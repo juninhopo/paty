@@ -1,6 +1,7 @@
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CommandId {
     OpenTerminal,
+    CopyMode,
     CloseTerminal,
     RenameTerminal,
     NewWorktree,
@@ -17,6 +18,9 @@ pub enum CommandId {
     NewPersonalIssue,
     ConfigureIssuesRepo,
     OpenAsk,
+    SearchSkills,
+    SwitchAgent,
+    LaunchAgent,
     Dictate,
     ToggleSidebar,
     TogglePanes,
@@ -56,6 +60,11 @@ const TERMINAL_COMMANDS: &[SubCommand] = &[
         id: CommandId::OpenTerminal,
         label: "New terminal",
         shortcut: "n",
+    },
+    SubCommand {
+        id: CommandId::CopyMode,
+        label: "Copy mode (Vim)",
+        shortcut: "Alt+V",
     },
     SubCommand {
         id: CommandId::RenameTerminal,
@@ -141,6 +150,24 @@ const PROJECT_COMMANDS: &[SubCommand] = &[
         id: CommandId::MoveProjectDown,
         label: "Move down",
         shortcut: "J",
+    },
+];
+
+const AGENT_COMMANDS: &[SubCommand] = &[
+    SubCommand {
+        id: CommandId::SearchSkills,
+        label: "Search skills...",
+        shortcut: "S",
+    },
+    SubCommand {
+        id: CommandId::SwitchAgent,
+        label: "Switch default agent...",
+        shortcut: "",
+    },
+    SubCommand {
+        id: CommandId::LaunchAgent,
+        label: "Launch agent in terminal",
+        shortcut: "",
     },
 ];
 
@@ -238,6 +265,10 @@ pub const GROUPS: &[CommandGroup] = &[
     CommandGroup {
         name: "Issue",
         kind: GroupKind::SubMenu(ISSUE_COMMANDS),
+    },
+    CommandGroup {
+        name: "Agent",
+        kind: GroupKind::SubMenu(AGENT_COMMANDS),
     },
     CommandGroup {
         name: "Git",

@@ -1,12 +1,14 @@
 mod ai_stats;
 mod app;
 mod ask;
+mod copy_mode;
 mod daemon;
 mod git;
 mod issues;
 mod log;
 mod metrics;
 mod palette;
+mod skills;
 mod store;
 mod term;
 mod toast;
@@ -123,8 +125,12 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
 
                 if app.dictation.is_some() {
                     handle_dictation_key(app, key);
+                } else if app.copy_mode.is_some() {
+                    handle_copy_mode_key(app, key);
                 } else if app.palette.is_some() {
                     handle_palette_key(app, key);
+                } else if app.agent_modal.is_some() {
+                    handle_agent_key(app, key);
                 } else if app.issue_modal.is_some() {
                     handle_issue_key(app, key);
                 } else if app.log_view_scroll.is_some() {
@@ -180,6 +186,12 @@ fn handle_terminal_key(app: &mut App, key: KeyEvent) {
     match (key.code, key.modifiers) {
         (KeyCode::Char('a'), m) if m.contains(KeyModifiers::CONTROL) => {
             app.swap_focus();
+        }
+        (KeyCode::Char('g'), m) if m.contains(KeyModifiers::CONTROL) => {
+            app.enter_copy_mode();
+        }
+        (KeyCode::Char('v'), m) if m.contains(KeyModifiers::ALT) => {
+            app.enter_copy_mode();
         }
         (KeyCode::Char('h'), m) if m.contains(KeyModifiers::CONTROL) => {
             app.focus_pane_left();
@@ -251,6 +263,8 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
         }
         (KeyCode::Char('L'), _) => app.open_log(),
         (KeyCode::Char('l'), m) if m.contains(KeyModifiers::SHIFT) => app.open_log(),
+        (KeyCode::Char('S'), _) => app.open_skills_search(),
+        (KeyCode::Char('s'), m) if m.contains(KeyModifiers::SHIFT) => app.open_skills_search(),
         (KeyCode::Char('h'), _) => app.set_collapsed_selected(true),
         (KeyCode::Char('l'), _) => app.set_collapsed_selected(false),
         (KeyCode::Char('G'), _) => app.select_last(),
@@ -270,6 +284,215 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Down, _) | (KeyCode::Char('j'), _) => app.select_next(),
         (KeyCode::Up, _) | (KeyCode::Char('k'), _) => app.select_prev(),
         _ => {}
+    }
+}
+
+fn handle_copy_mode_key(app: &mut App, key: KeyEvent) {
+    let Some(cm) = &mut app.copy_mode else {
+        return;
+    };
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            app.copy_mode = None;
+        }
+        KeyCode::Char('h') | KeyCode::Left => cm.move_left(),
+        KeyCode::Char('l') | KeyCode::Right => cm.move_right(),
+        KeyCode::Char('k') | KeyCode::Up => cm.move_up(),
+        KeyCode::Char('j') | KeyCode::Down => cm.move_down(),
+        KeyCode::Char('W') => cm.move_word_next(true),
+        KeyCode::Char('w') => cm.move_word_next(shift),
+        KeyCode::Char('E') => cm.move_word_end(true),
+        KeyCode::Char('e') => cm.move_word_end(shift),
+        KeyCode::Char('B') => cm.move_word_prev(true),
+        KeyCode::Char('b') => cm.move_word_prev(shift),
+        KeyCode::Char('0') | KeyCode::Home => cm.move_line_start(),
+        KeyCode::Char('^') => cm.move_first_non_blank(),
+        KeyCode::Char('$') | KeyCode::End => cm.move_line_end(),
+        KeyCode::Char('G') => cm.move_bottom(),
+        KeyCode::Char('g') => {
+            if shift {
+                cm.move_bottom();
+            } else {
+                cm.move_top();
+            }
+        }
+        KeyCode::Char('V') => cm.toggle_visual_line(),
+        KeyCode::Char('v') => {
+            if shift {
+                cm.toggle_visual_line();
+            } else {
+                cm.toggle_visual_char();
+            }
+        }
+        KeyCode::Char('y') | KeyCode::Enter => {
+            let res = cm.yank();
+            app.copy_mode = None;
+            match res {
+                Ok(n) => app.notify_info(format!("yanked {n} chars to clipboard")),
+                Err(e) => app.notify_warn(e),
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_agent_key(app: &mut App, key: KeyEvent) {
+    use app::AgentModal;
+
+    let Some(modal) = app.agent_modal.take() else {
+        return;
+    };
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+    match modal {
+        AgentModal::Skills {
+            items,
+            mut query,
+            mut selected,
+        } => {
+            let filter_indices = |q: &str| -> Vec<usize> {
+                let low = q.trim().to_ascii_lowercase();
+                items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        if low.is_empty() {
+                            return true;
+                        }
+                        let hay = format!("{} {}", s.name, s.description).to_ascii_lowercase();
+                        low.split_whitespace().all(|w| hay.contains(w))
+                    })
+                    .map(|(i, _)| i)
+                    .collect()
+            };
+            let matches = filter_indices(&query);
+            let total = matches.len();
+            match key.code {
+                KeyCode::Esc => return,
+                KeyCode::Down => {
+                    if total > 0 {
+                        selected = (selected + 1) % total;
+                    }
+                    app.agent_modal = Some(AgentModal::Skills {
+                        items,
+                        query,
+                        selected,
+                    });
+                }
+                KeyCode::Char('n' | 'j') if ctrl => {
+                    if total > 0 {
+                        selected = (selected + 1) % total;
+                    }
+                    app.agent_modal = Some(AgentModal::Skills {
+                        items,
+                        query,
+                        selected,
+                    });
+                }
+                KeyCode::Up => {
+                    if total > 0 {
+                        selected = (selected + total - 1) % total;
+                    }
+                    app.agent_modal = Some(AgentModal::Skills {
+                        items,
+                        query,
+                        selected,
+                    });
+                }
+                KeyCode::Char('p' | 'k') if ctrl => {
+                    if total > 0 {
+                        selected = (selected + total - 1) % total;
+                    }
+                    app.agent_modal = Some(AgentModal::Skills {
+                        items,
+                        query,
+                        selected,
+                    });
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                    let new_total = filter_indices(&query).len();
+                    selected = selected.min(new_total.saturating_sub(1));
+                    app.agent_modal = Some(AgentModal::Skills {
+                        items,
+                        query,
+                        selected,
+                    });
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    query.push(c);
+                    selected = 0;
+                    app.agent_modal = Some(AgentModal::Skills {
+                        items,
+                        query,
+                        selected,
+                    });
+                }
+                KeyCode::Enter => {
+                    if let Some(&orig) = matches.get(selected)
+                        && let Some(skill) = items.get(orig)
+                    {
+                        let name = skill.name.clone();
+                        app.insert_skill_invocation(&name);
+                    }
+                }
+                _ => {
+                    app.agent_modal = Some(AgentModal::Skills {
+                        items,
+                        query,
+                        selected,
+                    });
+                }
+            }
+        }
+        AgentModal::SwitchAgent {
+            agents,
+            current,
+            mut selected,
+        } => {
+            let total = agents.len();
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => return,
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if total > 0 {
+                        selected = (selected + 1) % total;
+                    }
+                    app.agent_modal = Some(AgentModal::SwitchAgent {
+                        agents,
+                        current,
+                        selected,
+                    });
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if total > 0 {
+                        selected = (selected + total - 1) % total;
+                    }
+                    app.agent_modal = Some(AgentModal::SwitchAgent {
+                        agents,
+                        current,
+                        selected,
+                    });
+                }
+                KeyCode::Enter => {
+                    if let Some(agent) = agents.get(selected) {
+                        match skills::save_default_agent(agent.command) {
+                            Ok(()) => {
+                                app.notify_info(format!("default agent set to {}", agent.command));
+                            }
+                            Err(e) => app.notify_warn(e),
+                        }
+                    }
+                }
+                _ => {
+                    app.agent_modal = Some(AgentModal::SwitchAgent {
+                        agents,
+                        current,
+                        selected,
+                    });
+                }
+            }
+        }
     }
 }
 

@@ -41,6 +41,13 @@ out of the box.
 - **Local Speech-to-Text dictation:** press `v` (or `Ctrl+V` in Ask) to dictate
   using the local `parakeet-unified-en-0.6b-Q8_0.gguf` model downloaded
   automatically in the background to `~/.config/paty/models/`.
+- **Agent & Skills:** press `S` (or `Agent → Search skills...`) to search local
+  skills across `~/.claude/skills`, `~/.config/opencode/skills`, and project
+  folders; switch your default agent (`claude`, `opencode`, `codex`, `gemini`,
+  `aider`) and launch it in a terminal.
+- **Vim Copy Mode:** press `Ctrl+G` or `Alt+V` inside any terminal to navigate
+  the screen with Vim motions (`hjkl`, `w/W`, `e/E`, `b/B`, `0/^/$`, `g/G`),
+  select with `v`/`V`, and yank straight to the clipboard with `y`.
 - **Event log:** press `L` to inspect, yank, or clear internal events and
   notices (`~/.config/paty/paty.log`).
 - **Mouse & scrollback:** click projects/panes, forward mouse clicks and wheel
@@ -74,7 +81,9 @@ out of the box.
 | `i` | Open personal issues |
 | `a` | Open Project Home / Ask assistant |
 | `v` / `Ctrl+V` | Dictate (speech to text) into terminal / Ask |
+| `S` | Search local agent skills |
 | `L` | Open internal event log |
+| `Ctrl+G` / `Alt+V` (in terminal) | Enter Vim Copy Mode (`hjkl`, `w/e/b/E`, `v/V`, `y`) |
 | `Ctrl+A` / `Ctrl+H` / `Ctrl+L` | Swap focus (sidebar ↔ panes) |
 | `Ctrl+K` / `Ctrl+J` (in terminal) | Scroll terminal history up / down (10 lines) |
 | `Ctrl+N` / `Ctrl+P` (in modals) | Navigate / scroll lists without leaving home row |

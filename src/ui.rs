@@ -55,6 +55,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_dictation(frame, frame.area(), dict);
     } else if let Some(palette) = &app.palette {
         draw_palette(frame, frame.area(), app, palette);
+    } else if let Some(agent) = &app.agent_modal {
+        draw_agent_modal(frame, frame.area(), agent);
     } else if let Some(modal) = &app.issue_modal {
         draw_issues_modal(frame, frame.area(), modal);
     } else if let Some(scroll) = app.log_view_scroll {
@@ -426,7 +428,14 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
             })
             .unwrap_or_else(|| fallback_sub.clone());
 
-        let border_color = if is_focused { ACCENT } else { BORDER_DIM };
+        let is_copying = app.copy_mode.as_ref().is_some_and(|cm| cm.term_id == id);
+        let border_color = if is_copying {
+            WARN_COLOR
+        } else if is_focused {
+            ACCENT
+        } else {
+            BORDER_DIM
+        };
         let pane_title = Line::from(vec![
             Span::styled(" ● ", Style::new().fg(title_color)),
             Span::styled(
@@ -441,7 +450,15 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
             .title(pane_title);
 
         let scroll_offset = app.frames.get(&id).map(|f| f.scroll_offset).unwrap_or(0);
-        if scroll_offset > 0 {
+        if is_copying {
+            block = block.title_top(
+                Line::from(Span::styled(
+                    " VIM COPY (hjkl · w/b · v/V select · y yank · Esc) ",
+                    Style::new().fg(WARN_COLOR).add_modifier(Modifier::BOLD),
+                ))
+                .right_aligned(),
+            );
+        } else if scroll_offset > 0 {
             block = block.title_top(
                 Line::from(Span::styled(
                     format!(" ↑ {scroll_offset} lines "),
@@ -453,7 +470,7 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
             let hint = if visible_ids.len() > 1 {
                 " Ctrl+H/L switch "
             } else {
-                " Ctrl+A sidebar "
+                " Ctrl+A sidebar · Alt+V vim copy "
             };
             block = block.title_top(
                 Line::from(Span::styled(hint, Style::new().fg(TEXT_DIM))).right_aligned(),
@@ -466,9 +483,15 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
         app.hit.panes.push((pane_rect, inner, id));
         app.sync_pane_size(id, inner.height, inner.width);
 
-        let show_cursor = is_focused && app.palette.is_none() && app.diff_view.is_none();
+        let show_cursor =
+            is_focused && !is_copying && app.palette.is_none() && app.diff_view.is_none();
         if let Some(term_frame) = app.frames.get(&id) {
             term::render_frame(term_frame, frame, inner, show_cursor);
+        }
+        if let Some(cm) = &app.copy_mode
+            && cm.term_id == id
+        {
+            cm.render_overlay(frame, inner);
         }
     }
 }
@@ -806,8 +829,8 @@ fn draw_toast(frame: &mut Frame, root: Rect, toast: &Toast) {
 }
 
 fn draw_palette(frame: &mut Frame, root: Rect, app: &App, palette: &Palette) {
-    let width = 76.min(root.width.saturating_sub(4));
-    let height = 16.min(root.height.saturating_sub(4));
+    let width = 92.min(root.width.saturating_sub(4));
+    let height = 24.min(root.height.saturating_sub(4));
     let area = Rect {
         x: root.x + (root.width.saturating_sub(width)) / 2,
         y: root.y + (root.height.saturating_sub(height)) / 2,
@@ -866,8 +889,10 @@ fn draw_palette(frame: &mut Frame, root: Rect, app: &App, palette: &Palette) {
                 let bg = if selected { SELECT_BG } else { Color::Reset };
 
                 let name_col = format!(" {:<11}", group.name);
-                let preview = group.preview();
-                let right = format!("{} ", group.right_hint());
+                let right = format!(" {} ", group.right_hint());
+                let max_preview =
+                    row_w.saturating_sub(name_col.chars().count() + right.chars().count());
+                let preview = truncate_chars(&group.preview(), max_preview);
                 let used =
                     name_col.chars().count() + preview.chars().count() + right.chars().count();
                 let pad = " ".repeat(row_w.saturating_sub(used));
@@ -882,7 +907,9 @@ fn draw_palette(frame: &mut Frame, root: Rect, app: &App, palette: &Palette) {
                     Span::styled(right, Style::new().fg(TEXT_DIM).bg(bg)),
                 ]));
             }
-            frame.render_widget(Paragraph::new(rows), list_inner);
+            let scroll = (palette.selected as u16)
+                .saturating_sub(list_inner.height.saturating_sub(2));
+            frame.render_widget(Paragraph::new(rows).scroll((scroll, 0)), list_inner);
 
             let enter_label = items
                 .get(palette.selected)
@@ -1051,6 +1078,155 @@ fn draw_palette(frame: &mut Frame, root: Rect, app: &App, palette: &Palette) {
                 ]);
                 frame.render_widget(Paragraph::new(hints), footer_area);
             }
+        }
+    }
+}
+
+fn draw_agent_modal(frame: &mut Frame, root: Rect, modal: &crate::app::AgentModal) {
+    use crate::app::AgentModal;
+
+    let width = 80.min(root.width.saturating_sub(4));
+    let height = 22.min(root.height.saturating_sub(4));
+    let area = Rect {
+        x: root.x + (root.width.saturating_sub(width)) / 2,
+        y: root.y + (root.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, area);
+
+    match modal {
+        AgentModal::Skills {
+            items,
+            query,
+            selected,
+        } => {
+            let q = query.trim().to_ascii_lowercase();
+            let filtered: Vec<&crate::skills::SkillEntry> = items
+                .iter()
+                .filter(|s| {
+                    if q.is_empty() {
+                        return true;
+                    }
+                    let hay = format!("{} {}", s.name, s.description).to_ascii_lowercase();
+                    q.split_whitespace().all(|w| hay.contains(w))
+                })
+                .collect();
+
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(ACCENT))
+                .title(Span::styled(
+                    format!(" Skills ({}/{}) ", filtered.len(), items.len()),
+                    Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+                ))
+                .title_bottom(
+                    Line::from(Span::styled(
+                        " Type to filter · Ctrl+N/P move · <ENTER> Insert /skill · <ESC> Close ",
+                        Style::new().fg(TEXT_DIM),
+                    ))
+                    .right_aligned(),
+                );
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+
+            let [list_area, input_area] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(3)]).areas(inner);
+
+            if filtered.is_empty() {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        "  No matching skills found in ~/.claude/skills or ~/.config/opencode/skills.",
+                        Style::new().fg(TEXT_DIM),
+                    )),
+                    list_area,
+                );
+            } else {
+                let row_w = list_area.width as usize;
+                let mut lines = Vec::new();
+                for (idx, skill) in filtered.iter().enumerate() {
+                    let is_sel = idx == *selected;
+                    let bg = if is_sel { SELECT_BG } else { Color::Reset };
+                    let name = format!("/{}", skill.name);
+                    let name_col = format!("{:<22}", truncate_chars(&name, 21));
+                    let desc_max = row_w.saturating_sub(name_col.chars().count() + 3);
+                    let desc = truncate_chars(&skill.description, desc_max);
+                    let pad = " ".repeat(
+                        row_w.saturating_sub(2 + name_col.chars().count() + desc.chars().count()),
+                    );
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            if is_sel { "▌ " } else { "  " },
+                            Style::new().fg(ACCENT).bg(bg),
+                        ),
+                        Span::styled(
+                            name_col,
+                            Style::new().fg(ACCENT).bg(bg).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(desc, Style::new().fg(TEXT_DIM).bg(bg)),
+                        Span::styled(pad, Style::new().bg(bg)),
+                    ]));
+                }
+                let scroll = (*selected as u16).saturating_sub(list_area.height.saturating_sub(2));
+                frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), list_area);
+            }
+
+            draw_palette_input(frame, input_area, " Search skills ", query, "<ENTER> Insert");
+        }
+        AgentModal::SwitchAgent {
+            agents,
+            current,
+            selected,
+        } => {
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(ACCENT))
+                .title(Span::styled(
+                    " Switch Default Agent ",
+                    Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+                ))
+                .title_bottom(
+                    Line::from(Span::styled(
+                        " j/k move · <ENTER> Set default · <ESC> Close ",
+                        Style::new().fg(TEXT_DIM),
+                    ))
+                    .right_aligned(),
+                );
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+
+            let mut lines = vec![Line::from("")];
+            for (idx, agent) in agents.iter().enumerate() {
+                let is_sel = idx == *selected;
+                let bg = if is_sel { SELECT_BG } else { Color::Reset };
+                let active_mark = if agent.command == current { " ✓" } else { "" };
+                let status = if agent.installed {
+                    "installed"
+                } else {
+                    "not found on PATH"
+                };
+                let status_color = if agent.installed { OK_COLOR } else { TEXT_DIM };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        if is_sel { "▌ " } else { "  " },
+                        Style::new().fg(ACCENT).bg(bg),
+                    ),
+                    Span::styled(
+                        format!("{:<12}", agent.command),
+                        Style::new().fg(ACCENT).bg(bg).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{:<16}", agent.label),
+                        Style::new().fg(Color::White).bg(bg),
+                    ),
+                    Span::styled(format!("[{status}]"), Style::new().fg(status_color).bg(bg)),
+                    Span::styled(
+                        active_mark,
+                        Style::new().fg(OK_COLOR).bg(bg).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            }
+            frame.render_widget(Paragraph::new(lines), inner);
         }
     }
 }
@@ -1580,7 +1756,7 @@ fn draw_diff(frame: &mut Frame, root: Rect, diff: &crate::app::DiffView) {
 
 fn draw_keys(frame: &mut Frame, root: Rect) {
     let width = 58.min(root.width.saturating_sub(4));
-    let height = 30.min(root.height.saturating_sub(4));
+    let height = 31.min(root.height.saturating_sub(4));
     let area = Rect {
         x: root.x + (root.width.saturating_sub(width)) / 2,
         y: root.y + (root.height.saturating_sub(height)) / 2,
@@ -1619,6 +1795,7 @@ fn draw_keys(frame: &mut Frame, root: Rect) {
         ("i", "Open personal issues"),
         ("a", "Open Ask assistant box"),
         ("v", "Dictate (speech to text)"),
+        ("S", "Search local agent skills"),
         ("L", "Open internal event log"),
         ("Ctrl+A / Ctrl+H/L", "Swap focus (sidebar ↔ terminal)"),
         ("Ctrl+Q", "Toggle sidebar"),

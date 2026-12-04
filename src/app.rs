@@ -8,12 +8,14 @@ use ratatui::layout::Rect;
 
 use crate::ai_stats::AiStats;
 use crate::ask::AskBox;
+use crate::copy_mode::CopyMode;
 use crate::daemon::{DaemonClient, SessionSummary};
 use crate::git::{self, FileDiff, GitCache};
 use crate::issues::{self, IssueEntry, RepoEntry};
 use crate::log::EventLog;
 use crate::metrics::Metrics;
 use crate::palette::{CommandId, Palette, PaletteMode, PromptKind};
+use crate::skills::{self, AgentOption, SkillEntry};
 use crate::store::{self, Project};
 use crate::term::{self, TermFrame};
 use crate::toast::Toast;
@@ -79,6 +81,19 @@ impl DiffView {
     }
 }
 
+pub enum AgentModal {
+    Skills {
+        items: Vec<SkillEntry>,
+        query: String,
+        selected: usize,
+    },
+    SwitchAgent {
+        agents: Vec<AgentOption>,
+        current: String,
+        selected: usize,
+    },
+}
+
 pub enum IssueModal {
     PickRepo {
         repos: Vec<RepoEntry>,
@@ -129,8 +144,10 @@ pub struct App {
     pub palette: Option<Palette>,
     pub diff_view: Option<DiffView>,
     pub issue_modal: Option<IssueModal>,
+    pub agent_modal: Option<AgentModal>,
     pub ask_box: Option<AskBox>,
     pub dictation: Option<Dictation>,
+    pub copy_mode: Option<CopyMode>,
     pub log: EventLog,
     pub log_view_scroll: Option<u16>,
     pub last_removed: Option<(usize, Project)>,
@@ -166,8 +183,10 @@ impl App {
             palette: None,
             diff_view: None,
             issue_modal: None,
+            agent_modal: None,
             ask_box: None,
             dictation: None,
+            copy_mode: None,
             log: EventLog::new(),
             log_view_scroll: None,
             last_removed: None,
@@ -708,6 +727,74 @@ impl App {
         self.notify_info("dictation inserted");
     }
 
+    pub fn enter_copy_mode(&mut self) {
+        let Some(id) = self.active_terminal_id() else {
+            self.notify_warn("no open terminal here");
+            return;
+        };
+        let Some(frame) = self.frames.get(&id) else {
+            self.notify_warn("terminal screen not ready");
+            return;
+        };
+        self.copy_mode = Some(CopyMode::from_frame(id, frame));
+        self.focus = Focus::Terminal;
+    }
+
+    pub fn open_skills_search(&mut self) {
+        let proj = self.selected_project().map(|p| p.path.as_path());
+        let items = skills::discover_skills(proj);
+        self.agent_modal = Some(AgentModal::Skills {
+            items,
+            query: String::new(),
+            selected: 0,
+        });
+    }
+
+    pub fn open_agent_switcher(&mut self) {
+        let agents = skills::available_agents();
+        let current = skills::load_default_agent();
+        let selected = agents
+            .iter()
+            .position(|a| a.command == current)
+            .unwrap_or(0);
+        self.agent_modal = Some(AgentModal::SwitchAgent {
+            agents,
+            current,
+            selected,
+        });
+    }
+
+    pub fn launch_default_agent(&mut self) {
+        let cmd = skills::load_default_agent();
+        self.selected_home = false;
+        self.new_terminal_in_selected_project();
+        if let Some(id) = self.active_terminal_id() {
+            let line = format!("{cmd}\r");
+            self.daemon.input(id, line.into_bytes());
+            self.notify_info(format!("launched {cmd}"));
+        }
+    }
+
+    pub fn insert_skill_invocation(&mut self, skill_name: &str) {
+        let text = format!("/{skill_name} ");
+        if self.selected_home {
+            self.sync_home_ask();
+            if let Some(ask) = &mut self.ask_box {
+                ask.input.push_str(&text);
+            }
+            self.focus = Focus::Ask;
+        } else {
+            if self.active_terminal_id().is_none() {
+                self.open_or_focus_terminal();
+            }
+            if let Some(id) = self.active_terminal_id() {
+                self.daemon.input(id, text.into_bytes());
+                self.focus = Focus::Terminal;
+            }
+        }
+        self.notify_info(format!("inserted /{skill_name}"));
+    }
+
     pub fn open_ask(&mut self) {
         self.selected_home = true;
         self.selected_term_id = None;
@@ -738,6 +825,7 @@ impl App {
             || self.show_keys
             || self.diff_view.is_some()
             || self.issue_modal.is_some()
+            || self.agent_modal.is_some()
             || self.log_view_scroll.is_some()
         {
             return;
@@ -911,6 +999,10 @@ impl App {
                 self.palette = None;
                 self.new_terminal_in_selected_project();
             }
+            CommandId::CopyMode => {
+                self.palette = None;
+                self.enter_copy_mode();
+            }
             CommandId::CloseTerminal => {
                 self.palette = None;
                 self.close_selected_terminal();
@@ -968,6 +1060,18 @@ impl App {
             CommandId::OpenAsk => {
                 self.palette = None;
                 self.open_ask();
+            }
+            CommandId::SearchSkills => {
+                self.palette = None;
+                self.open_skills_search();
+            }
+            CommandId::SwitchAgent => {
+                self.palette = None;
+                self.open_agent_switcher();
+            }
+            CommandId::LaunchAgent => {
+                self.palette = None;
+                self.launch_default_agent();
             }
             CommandId::Dictate => {
                 self.palette = None;
