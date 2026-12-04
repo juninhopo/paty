@@ -7,13 +7,17 @@ use crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 
 use crate::ai_stats::AiStats;
+use crate::ask::AskBox;
 use crate::daemon::{DaemonClient, SessionSummary};
 use crate::git::{self, FileDiff, GitCache};
+use crate::issues::{self, IssueEntry, RepoEntry};
+use crate::log::EventLog;
 use crate::metrics::Metrics;
 use crate::palette::{CommandId, Palette, PaletteMode, PromptKind};
 use crate::store::{self, Project};
 use crate::term::{self, TermFrame};
 use crate::toast::Toast;
+use crate::voice::{DictateTarget, Dictation};
 
 const SIDEBAR_MIN: u16 = 22;
 const SIDEBAR_MAX: u16 = 52;
@@ -23,10 +27,12 @@ const SIDEBAR_DEFAULT: u16 = 30;
 pub enum Focus {
     Sidebar,
     Terminal,
+    Ask,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SidebarRow {
+    ProjectHome(usize),
     Project(usize),
     Terminal { project_idx: usize, term_id: u32 },
 }
@@ -35,7 +41,7 @@ pub enum SidebarRow {
 pub struct LayoutHit {
     pub sidebar_area: Rect,
     pub main_area: Rect,
-    pub term_inner: Rect,
+    pub panes: Vec<(Rect, Rect, u32)>,
     pub rows: Vec<(u16, u16, SidebarRow)>,
 }
 
@@ -73,26 +79,61 @@ impl DiffView {
     }
 }
 
+pub enum IssueModal {
+    PickRepo {
+        repos: Vec<RepoEntry>,
+        query: String,
+        selected: usize,
+    },
+    CreateRepo {
+        value: String,
+    },
+    List {
+        repo: String,
+        items: Vec<IssueEntry>,
+        selected: usize,
+    },
+    NewIssue {
+        repo: String,
+        value: String,
+    },
+    Comment {
+        repo: String,
+        number: u64,
+        title: String,
+        value: String,
+    },
+}
+
 pub struct App {
     pub host: String,
     pub projects: Vec<Project>,
     pub selected: usize,
+    pub selected_home: bool,
     pub selected_term_id: Option<u32>,
     pub metrics: Metrics,
     pub ai: AiStats,
     pub git: GitCache,
     pub daemon: DaemonClient,
     pub sessions: Vec<SessionSummary>,
-    pub active_frame: Option<TermFrame>,
+    pub frames: std::collections::HashMap<u32, TermFrame>,
+    pub split_panes: bool,
     pub sidebar_visible: bool,
     pub sidebar_width: u16,
     pub sidebar_scroll: u16,
     pub focus: Focus,
     pub collapsed: HashSet<PathBuf>,
-    pub pane_size: (u16, u16),
+    pub pane_sizes: std::collections::HashMap<u32, (u16, u16)>,
+    pub default_pane_size: (u16, u16),
     pub hit: LayoutHit,
     pub palette: Option<Palette>,
     pub diff_view: Option<DiffView>,
+    pub issue_modal: Option<IssueModal>,
+    pub ask_box: Option<AskBox>,
+    pub dictation: Option<Dictation>,
+    pub log: EventLog,
+    pub log_view_scroll: Option<u16>,
+    pub last_removed: Option<(usize, Project)>,
     pub show_keys: bool,
     pub toast: Option<Toast>,
     pub should_quit: bool,
@@ -100,26 +141,36 @@ pub struct App {
 
 impl App {
     pub fn load(daemon: DaemonClient) -> Self {
+        crate::voice::ensure_model_background();
         let mut app = Self {
             host: detect_hostname(),
             projects: store::load(),
             selected: 0,
+            selected_home: false,
             selected_term_id: None,
             metrics: Metrics::new(),
             ai: AiStats::new(),
             git: GitCache::new(),
             daemon,
             sessions: Vec::new(),
-            active_frame: None,
+            frames: std::collections::HashMap::new(),
+            split_panes: false,
             sidebar_visible: true,
             sidebar_width: SIDEBAR_DEFAULT,
             sidebar_scroll: 0,
             focus: Focus::Sidebar,
             collapsed: HashSet::new(),
-            pane_size: (24, 80),
+            pane_sizes: std::collections::HashMap::new(),
+            default_pane_size: (24, 80),
             hit: LayoutHit::default(),
             palette: None,
             diff_view: None,
+            issue_modal: None,
+            ask_box: None,
+            dictation: None,
+            log: EventLog::new(),
+            log_view_scroll: None,
+            last_removed: None,
             show_keys: false,
             toast: None,
             should_quit: false,
@@ -136,6 +187,20 @@ impl App {
         if self.toast.as_ref().is_some_and(Toast::is_expired) {
             self.toast = None;
         }
+        if let Some(ask) = &mut self.ask_box {
+            ask.poll();
+        }
+        if let Some(dict) = &mut self.dictation {
+            dict.poll();
+            if let Some(result) = dict.finished.take() {
+                let target = dict.target;
+                self.dictation = None;
+                match result {
+                    Ok(text) => self.insert_dictated_text(target, text),
+                    Err(err) => self.notify_warn(err),
+                }
+            }
+        }
         self.refresh_sessions();
     }
 
@@ -148,12 +213,66 @@ impl App {
             self.selected_term_id = None;
         }
 
-        if let Some(id) = self.active_terminal_id() {
-            self.active_frame = self.daemon.snapshot(id);
-        } else {
-            self.active_frame = None;
-            if self.focus == Focus::Terminal {
-                self.focus = Focus::Sidebar;
+        let visible_ids = self.visible_terminal_ids();
+        self.frames.retain(|id, _| visible_ids.contains(id));
+        self.pane_sizes.retain(|id, _| self.sessions.iter().any(|s| s.id == *id));
+
+        for id in &visible_ids {
+            if let Some(frame) = self.daemon.snapshot(*id) {
+                self.frames.insert(*id, frame);
+            }
+        }
+
+        if visible_ids.is_empty() && self.focus == Focus::Terminal {
+            self.focus = Focus::Sidebar;
+        }
+    }
+
+    pub fn visible_terminal_ids(&self) -> Vec<u32> {
+        let Some(project) = self.selected_project() else {
+            return Vec::new();
+        };
+        if self.split_panes {
+            let ids: Vec<u32> = self
+                .sessions
+                .iter()
+                .filter(|s| s.path == project.path)
+                .map(|s| s.id)
+                .collect();
+            if !ids.is_empty() {
+                return ids;
+            }
+        }
+        self.active_terminal_id().into_iter().collect()
+    }
+
+    pub fn focus_pane_left(&mut self) {
+        if self.split_panes {
+            let ids = self.visible_terminal_ids();
+            if let Some(active) = self.active_terminal_id()
+                && let Some(pos) = ids.iter().position(|&id| id == active)
+                && pos > 0
+            {
+                let prev = ids[pos - 1];
+                self.selected_term_id = Some(prev);
+                self.daemon.ack(prev);
+                return;
+            }
+        }
+        self.sidebar_visible = true;
+        self.focus = Focus::Sidebar;
+    }
+
+    pub fn focus_pane_right(&mut self) {
+        if self.split_panes {
+            let ids = self.visible_terminal_ids();
+            if let Some(active) = self.active_terminal_id()
+                && let Some(pos) = ids.iter().position(|&id| id == active)
+                && pos + 1 < ids.len()
+            {
+                let next = ids[pos + 1];
+                self.selected_term_id = Some(next);
+                self.daemon.ack(next);
             }
         }
     }
@@ -165,6 +284,7 @@ impl App {
     pub fn sidebar_rows(&self) -> Vec<SidebarRow> {
         let mut rows = Vec::new();
         for (idx, project) in self.projects.iter().enumerate() {
+            rows.push(SidebarRow::ProjectHome(idx));
             rows.push(SidebarRow::Project(idx));
             if !self.collapsed.contains(&project.path) {
                 for s in self.sessions.iter().filter(|s| s.path == project.path) {
@@ -182,7 +302,9 @@ impl App {
         if self.projects.is_empty() {
             return None;
         }
-        if let Some(id) = self.selected_term_id {
+        if self.selected_home {
+            Some(SidebarRow::ProjectHome(self.selected))
+        } else if let Some(id) = self.selected_term_id {
             Some(SidebarRow::Terminal {
                 project_idx: self.selected,
                 term_id: id,
@@ -194,8 +316,15 @@ impl App {
 
     fn apply_row(&mut self, row: SidebarRow) {
         match row {
+            SidebarRow::ProjectHome(idx) => {
+                self.selected = idx;
+                self.selected_home = true;
+                self.selected_term_id = None;
+                self.sync_home_ask();
+            }
             SidebarRow::Project(idx) => {
                 self.selected = idx;
+                self.selected_home = false;
                 self.selected_term_id = None;
             }
             SidebarRow::Terminal {
@@ -203,8 +332,23 @@ impl App {
                 term_id,
             } => {
                 self.selected = project_idx;
+                self.selected_home = false;
                 self.selected_term_id = Some(term_id);
             }
+        }
+    }
+
+    pub fn sync_home_ask(&mut self) {
+        let idx = self.selected;
+        let name = self
+            .projects
+            .get(idx)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "workspace".into());
+        match &mut self.ask_box {
+            Some(ask) if ask.project_index == idx => {}
+            Some(ask) => ask.switch_project(idx, &name),
+            None => self.ask_box = Some(AskBox::open(idx, &name)),
         }
     }
 
@@ -223,10 +367,10 @@ impl App {
         self.sessions.iter().find(|s| s.id == id)
     }
 
-    pub fn sync_pane_size(&mut self, rows: u16, cols: u16) {
-        let changed = self.pane_size != (rows, cols);
-        self.pane_size = (rows, cols);
-        if changed && let Some(id) = self.active_terminal_id() {
+    pub fn sync_pane_size(&mut self, id: u32, rows: u16, cols: u16) {
+        self.default_pane_size = (rows, cols);
+        let prev = self.pane_sizes.insert(id, (rows, cols));
+        if prev != Some((rows, cols)) {
             self.daemon.resize(id, rows, cols);
         }
     }
@@ -243,8 +387,13 @@ impl App {
     }
 
     pub fn open_or_focus_terminal(&mut self) {
+        if self.selected_home {
+            self.sync_home_ask();
+            self.focus = Focus::Ask;
+            return;
+        }
         if let Some(id) = self.active_terminal_id() {
-            let (rows, cols) = self.pane_size;
+            let (rows, cols) = self.pane_sizes.get(&id).copied().unwrap_or(self.default_pane_size);
             self.daemon.resize(id, rows, cols);
             self.daemon.ack(id);
             self.selected_term_id = Some(id);
@@ -267,7 +416,7 @@ impl App {
         } else {
             format!("{} {}", project.name, count + 1)
         };
-        let (rows, cols) = self.pane_size;
+        let (rows, cols) = self.default_pane_size;
 
         match self.daemon.new_terminal(&path, title, rows, cols) {
             Ok(id) => {
@@ -317,25 +466,42 @@ impl App {
 
     pub fn remove_selected_project(&mut self) {
         if self.selected < self.projects.len() {
-            let removed = self.projects.remove(self.selected);
+            let idx = self.selected;
+            let removed = self.projects.remove(idx);
+            let name = removed.name.clone();
             self.daemon.close_project(&removed.path);
             self.collapsed.remove(&removed.path);
+            self.last_removed = Some((idx, removed));
             self.selected_term_id = None;
             if self.selected >= self.projects.len() && self.selected > 0 {
                 self.selected -= 1;
             }
             let _ = store::save(&self.projects);
-            self.toast = Some(Toast::info(format!("removed {}", removed.name)));
+            self.toast = Some(Toast::info(format!("removed {name} — press u to undo")));
             self.refresh_sessions();
         } else {
             self.toast = Some(Toast::warn("no project selected"));
         }
     }
 
+    pub fn undo_remove_project(&mut self) {
+        let Some((idx, project)) = self.last_removed.take() else {
+            self.toast = Some(Toast::warn("nothing to undo"));
+            return;
+        };
+        let insert_at = idx.min(self.projects.len());
+        let name = project.name.clone();
+        self.projects.insert(insert_at, project);
+        self.selected = insert_at;
+        self.selected_term_id = None;
+        let _ = store::save(&self.projects);
+        self.toast = Some(Toast::info(format!("restored {name}")));
+    }
+
     pub fn swap_focus(&mut self) {
         match self.focus {
             Focus::Sidebar => self.open_or_focus_terminal(),
-            Focus::Terminal => {
+            Focus::Terminal | Focus::Ask => {
                 self.sidebar_visible = true;
                 self.focus = Focus::Sidebar;
             }
@@ -443,21 +609,173 @@ impl App {
         }
     }
 
+    pub fn open_personal_issues(&mut self) {
+        if let Some(repo) = issues::load_repo() {
+            self.load_issues_list(repo);
+        } else {
+            self.open_issues_repo_picker();
+        }
+    }
+
+    pub fn open_issues_repo_picker(&mut self) {
+        match issues::list_user_repos() {
+            Ok(repos) => {
+                self.issue_modal = Some(IssueModal::PickRepo {
+                    repos,
+                    query: String::new(),
+                    selected: 0,
+                });
+            }
+            Err(err) => {
+                self.toast = Some(Toast::warn(err));
+            }
+        }
+    }
+
+    pub fn load_issues_list(&mut self, repo: String) {
+        match issues::list_issues(&repo) {
+            Ok(items) => {
+                self.issue_modal = Some(IssueModal::List {
+                    repo,
+                    items,
+                    selected: 0,
+                });
+            }
+            Err(err) => {
+                self.toast = Some(Toast::warn(err));
+            }
+        }
+    }
+
+    pub fn open_new_personal_issue(&mut self) {
+        if let Some(repo) = issues::load_repo() {
+            self.issue_modal = Some(IssueModal::NewIssue {
+                repo,
+                value: String::new(),
+            });
+        } else {
+            self.open_issues_repo_picker();
+        }
+    }
+
+    pub fn open_url(&mut self, url: &str) {
+        open_url_in_browser(url);
+        self.toast = Some(Toast::info(format!("opened {url}")));
+    }
+
+    pub fn notify_info(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.log.info(msg.clone());
+        self.toast = Some(Toast::info(msg));
+    }
+
+    pub fn notify_warn(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.log.warn(msg.clone());
+        self.toast = Some(Toast::warn(msg));
+    }
+
+    pub fn open_log(&mut self) {
+        let end = self.log.entries.len().saturating_sub(1) as u16;
+        self.log_view_scroll = Some(end);
+    }
+
+    pub fn start_dictation(&mut self, target: DictateTarget) {
+        self.log.info("started dictation");
+        self.dictation = Some(Dictation::start(target));
+    }
+
+    fn insert_dictated_text(&mut self, target: DictateTarget, text: String) {
+        match target {
+            DictateTarget::Ask => {
+                if let Some(ask) = &mut self.ask_box {
+                    if !ask.input.is_empty() && !ask.input.ends_with(' ') {
+                        ask.input.push(' ');
+                    }
+                    ask.input.push_str(&text);
+                }
+            }
+            DictateTarget::Terminal => {
+                if self.active_terminal_id().is_none() {
+                    self.open_or_focus_terminal();
+                }
+                if let Some(id) = self.active_terminal_id() {
+                    self.daemon.input(id, text.into_bytes());
+                    self.focus = Focus::Terminal;
+                }
+            }
+        }
+        self.notify_info("dictation inserted");
+    }
+
+    pub fn open_ask(&mut self) {
+        self.selected_home = true;
+        self.selected_term_id = None;
+        self.sync_home_ask();
+        self.focus = Focus::Ask;
+    }
+
+    pub fn submit_ask(&mut self) {
+        let Some(ask) = &mut self.ask_box else {
+            return;
+        };
+        let (name, path) = self
+            .projects
+            .get(ask.project_index)
+            .map(|p| (p.name.clone(), p.path.clone()))
+            .unwrap_or_else(|| {
+                (
+                    "workspace".into(),
+                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                )
+            });
+        let repo = issues::load_repo();
+        ask.submit(name, path, repo);
+    }
+
     pub fn handle_click(&mut self, col: u16, row: u16, open_link: bool) {
-        if self.palette.is_some() || self.show_keys || self.diff_view.is_some() {
+        if self.palette.is_some()
+            || self.show_keys
+            || self.diff_view.is_some()
+            || self.issue_modal.is_some()
+            || self.log_view_scroll.is_some()
+        {
             return;
         }
         let pos = ratatui::layout::Position::new(col, row);
-        if open_link && self.hit.term_inner.contains(pos) {
-            let rel_row = (row - self.hit.term_inner.y) as usize;
-            let rel_col = (col - self.hit.term_inner.x) as usize;
-            if let Some(frame) = &self.active_frame
-                && let Some(url) = term::url_at(frame, rel_row, rel_col)
-            {
-                open_url_in_browser(&url);
-                self.toast = Some(Toast::info(format!("opened {url}")));
-                return;
+        if self.selected_home && self.hit.main_area.contains(pos) {
+            self.sync_home_ask();
+            self.focus = Focus::Ask;
+            return;
+        }
+        if let Some((outer, inner, id)) = self
+            .hit
+            .panes
+            .iter()
+            .find(|(outer, _, _)| outer.contains(pos))
+            .copied()
+        {
+            if open_link && inner.contains(pos) {
+                let rel_row = (row - inner.y) as usize;
+                let rel_col = (col - inner.x) as usize;
+                if let Some(frame) = self.frames.get(&id)
+                    && let Some(url) = term::url_at(frame, rel_row, rel_col)
+                {
+                    open_url_in_browser(&url);
+                    self.toast = Some(Toast::info(format!("opened {url}")));
+                    return;
+                }
             }
+            let _ = outer;
+            self.selected_term_id = Some(id);
+            self.focus = Focus::Terminal;
+            self.daemon.ack(id);
+            if inner.contains(pos) {
+                let rel_col = col - inner.x;
+                let rel_row = row - inner.y;
+                self.daemon.mouse(id, 0, rel_col, rel_row, true);
+            }
+            return;
         }
         if self.sidebar_visible && self.hit.sidebar_area.contains(pos) {
             self.focus = Focus::Sidebar;
@@ -476,13 +794,6 @@ impl App {
             }
         } else if self.hit.main_area.contains(pos) {
             self.open_or_focus_terminal();
-            if self.hit.term_inner.contains(pos)
-                && let Some(id) = self.active_terminal_id()
-            {
-                let rel_col = col - self.hit.term_inner.x;
-                let rel_row = row - self.hit.term_inner.y;
-                self.daemon.mouse(id, 0, rel_col, rel_row, true);
-            }
         }
     }
 
@@ -491,11 +802,15 @@ impl App {
             return;
         }
         let pos = ratatui::layout::Position::new(col, row);
-        if self.hit.term_inner.contains(pos)
-            && let Some(id) = self.active_terminal_id()
+        if let Some((_, inner, id)) = self
+            .hit
+            .panes
+            .iter()
+            .find(|(_, inner, _)| inner.contains(pos))
+            .copied()
         {
-            let rel_col = col - self.hit.term_inner.x;
-            let rel_row = row - self.hit.term_inner.y;
+            let rel_col = col - inner.x;
+            let rel_row = row - inner.y;
             self.daemon.mouse(id, 32, rel_col, rel_row, true);
         }
     }
@@ -505,16 +820,40 @@ impl App {
             return;
         }
         let pos = ratatui::layout::Position::new(col, row);
-        if self.hit.term_inner.contains(pos)
-            && let Some(id) = self.active_terminal_id()
+        if let Some((_, inner, id)) = self
+            .hit
+            .panes
+            .iter()
+            .find(|(_, inner, _)| inner.contains(pos))
+            .copied()
         {
-            let rel_col = col - self.hit.term_inner.x;
-            let rel_row = row - self.hit.term_inner.y;
+            let rel_col = col - inner.x;
+            let rel_row = row - inner.y;
             self.daemon.mouse(id, 0, rel_col, rel_row, false);
         }
     }
 
     pub fn handle_scroll(&mut self, col: u16, row: u16, up: bool) {
+        if let Some(scroll) = &mut self.log_view_scroll {
+            if up {
+                *scroll = scroll.saturating_sub(2);
+            } else {
+                let max = self.log.entries.len().saturating_sub(1) as u16;
+                *scroll = (*scroll + 2).min(max);
+            }
+            return;
+        }
+        if self.selected_home
+            && self.hit.main_area.contains(ratatui::layout::Position::new(col, row))
+            && let Some(ask) = &mut self.ask_box
+        {
+            if up {
+                ask.scroll = ask.scroll.saturating_sub(2);
+            } else {
+                ask.scroll = ask.scroll.saturating_add(2);
+            }
+            return;
+        }
         if let Some(diff) = &mut self.diff_view {
             if up {
                 diff.scroll = diff.scroll.saturating_sub(3);
@@ -534,10 +873,31 @@ impl App {
             } else {
                 self.select_next();
             }
-        } else if self.hit.main_area.contains(pos) {
-            let rel_col = col.saturating_sub(self.hit.term_inner.x);
-            let rel_row = row.saturating_sub(self.hit.term_inner.y);
-            self.scroll_terminal(if up { 3 } else { -3 }, rel_col, rel_row);
+        } else if let Some((_, inner, id)) = self
+            .hit
+            .panes
+            .iter()
+            .find(|(outer, _, _)| outer.contains(pos))
+            .copied()
+        {
+            let rel_col = col.saturating_sub(inner.x);
+            let rel_row = row.saturating_sub(inner.y);
+            self.daemon.scroll(id, if up { 3 } else { -3 }, rel_col, rel_row);
+        }
+    }
+
+    pub fn open_rename_selected(&mut self) {
+        self.open_palette();
+        match self.current_row() {
+            Some(SidebarRow::Terminal { .. }) => {
+                self.run_command(CommandId::RenameTerminal);
+            }
+            Some(SidebarRow::Project(_) | SidebarRow::ProjectHome(_)) => {
+                self.run_command(CommandId::RenameProject);
+            }
+            None => {
+                self.palette = None;
+            }
         }
     }
 
@@ -593,6 +953,31 @@ impl App {
                     }
                 }
             }
+            CommandId::OpenIssues => {
+                self.palette = None;
+                self.open_personal_issues();
+            }
+            CommandId::NewPersonalIssue => {
+                self.palette = None;
+                self.open_new_personal_issue();
+            }
+            CommandId::ConfigureIssuesRepo => {
+                self.palette = None;
+                self.open_issues_repo_picker();
+            }
+            CommandId::OpenAsk => {
+                self.palette = None;
+                self.open_ask();
+            }
+            CommandId::Dictate => {
+                self.palette = None;
+                let target = if self.ask_box.is_some() {
+                    DictateTarget::Ask
+                } else {
+                    DictateTarget::Terminal
+                };
+                self.start_dictation(target);
+            }
             CommandId::AddProject => {
                 if let Some(palette) = &mut self.palette {
                     palette.start_prompt(PromptKind::AddProject, "Folder path", "~/".into());
@@ -614,6 +999,10 @@ impl App {
                 self.palette = None;
                 self.remove_selected_project();
             }
+            CommandId::UndoRemoveProject => {
+                self.palette = None;
+                self.undo_remove_project();
+            }
             CommandId::MoveProjectUp => {
                 self.palette = None;
                 self.move_up();
@@ -621,6 +1010,17 @@ impl App {
             CommandId::MoveProjectDown => {
                 self.palette = None;
                 self.move_down();
+            }
+            CommandId::TogglePanes => {
+                self.palette = None;
+                self.split_panes = !self.split_panes;
+                let msg = if self.split_panes {
+                    "panes mode: on"
+                } else {
+                    "panes mode: off"
+                };
+                self.toast = Some(Toast::info(msg));
+                self.refresh_sessions();
             }
             CommandId::ToggleSidebar => {
                 self.palette = None;
@@ -641,6 +1041,26 @@ impl App {
                 self.palette = None;
                 self.swap_focus();
             }
+            CommandId::OpenLog => {
+                self.palette = None;
+                self.open_log();
+            }
+            CommandId::YankLog => {
+                self.palette = None;
+                match self.log.yank_all() {
+                    Ok(n) => self.notify_info(format!("copied {n} log entries")),
+                    Err(e) => self.notify_warn(e),
+                }
+            }
+            CommandId::DismissNotice => {
+                self.palette = None;
+                self.toast = None;
+            }
+            CommandId::ClearLog => {
+                self.palette = None;
+                self.log.clear();
+                self.notify_info("log cleared");
+            }
             CommandId::Detach => {
                 self.palette = None;
                 self.should_quit = true;
@@ -657,14 +1077,31 @@ impl App {
         let Some(palette) = self.palette.take() else {
             return;
         };
-        let PaletteMode::Prompt { kind, value, .. } = palette.mode else {
+        let PaletteMode::Prompt {
+            kind,
+            value,
+            selected,
+            ..
+        } = palette.mode
+        else {
             return;
         };
 
         match kind {
             PromptKind::AddProject => {
-                let path = store::expand_tilde(&value);
-                match self.add_and_select(&path) {
+                let candidates = store::complete_folders(&value);
+                let target = if let Some(picked) = candidates.get(selected)
+                    && !store::expand_tilde(&value).is_dir()
+                {
+                    picked.clone()
+                } else if let Some(picked) = candidates.get(selected)
+                    && !value.trim().ends_with('/')
+                {
+                    picked.clone()
+                } else {
+                    store::expand_tilde(&value)
+                };
+                match self.add_and_select(&target) {
                     Ok(idx) => {
                         let name = self.projects[idx].name.clone();
                         self.toast = Some(Toast::info(format!("added {name}")));

@@ -7,15 +7,26 @@ pub enum CommandId {
     AddProject,
     RenameProject,
     RemoveProject,
+    UndoRemoveProject,
     MoveProjectUp,
     MoveProjectDown,
     GitDiff,
     GitOpenPr,
     GitCopyPrLink,
+    OpenIssues,
+    NewPersonalIssue,
+    ConfigureIssuesRepo,
+    OpenAsk,
+    Dictate,
     ToggleSidebar,
+    TogglePanes,
     GrowSidebar,
     ShrinkSidebar,
     SwapFocus,
+    OpenLog,
+    YankLog,
+    DismissNotice,
+    ClearLog,
     Detach,
     StopDaemon,
 }
@@ -28,7 +39,6 @@ pub struct SubCommand {
 
 pub enum GroupKind {
     SubMenu(&'static [SubCommand]),
-    #[allow(dead_code)]
     Direct {
         id: CommandId,
         description: &'static str,
@@ -65,6 +75,24 @@ const WORKTREE_COMMANDS: &[SubCommand] = &[SubCommand {
     shortcut: "",
 }];
 
+const ISSUE_COMMANDS: &[SubCommand] = &[
+    SubCommand {
+        id: CommandId::OpenIssues,
+        label: "Personal issues",
+        shortcut: "i",
+    },
+    SubCommand {
+        id: CommandId::NewPersonalIssue,
+        label: "New personal issue...",
+        shortcut: "",
+    },
+    SubCommand {
+        id: CommandId::ConfigureIssuesRepo,
+        label: "Configure repo...",
+        shortcut: "",
+    },
+];
+
 const GIT_COMMANDS: &[SubCommand] = &[
     SubCommand {
         id: CommandId::GitDiff,
@@ -97,7 +125,12 @@ const PROJECT_COMMANDS: &[SubCommand] = &[
     SubCommand {
         id: CommandId::RemoveProject,
         label: "Remove from list",
-        shortcut: "",
+        shortcut: "d",
+    },
+    SubCommand {
+        id: CommandId::UndoRemoveProject,
+        label: "Undo remove",
+        shortcut: "u",
     },
     SubCommand {
         id: CommandId::MoveProjectUp,
@@ -111,7 +144,18 @@ const PROJECT_COMMANDS: &[SubCommand] = &[
     },
 ];
 
+const VOICE_COMMANDS: &[SubCommand] = &[SubCommand {
+    id: CommandId::Dictate,
+    label: "Dictate (speech to text)",
+    shortcut: "v",
+}];
+
 const LAYOUT_COMMANDS: &[SubCommand] = &[
+    SubCommand {
+        id: CommandId::TogglePanes,
+        label: "Show as panes",
+        shortcut: "p",
+    },
     SubCommand {
         id: CommandId::SwapFocus,
         label: "Swap focus",
@@ -131,6 +175,29 @@ const LAYOUT_COMMANDS: &[SubCommand] = &[
         id: CommandId::ShrinkSidebar,
         label: "Shrink sidebar",
         shortcut: "Alt+-",
+    },
+];
+
+const LOG_COMMANDS: &[SubCommand] = &[
+    SubCommand {
+        id: CommandId::OpenLog,
+        label: "Open",
+        shortcut: "L",
+    },
+    SubCommand {
+        id: CommandId::YankLog,
+        label: "Yank all",
+        shortcut: "",
+    },
+    SubCommand {
+        id: CommandId::DismissNotice,
+        label: "Dismiss notice",
+        shortcut: "",
+    },
+    SubCommand {
+        id: CommandId::ClearLog,
+        label: "Clear",
+        shortcut: "",
     },
 ];
 
@@ -161,12 +228,32 @@ pub const GROUPS: &[CommandGroup] = &[
         kind: GroupKind::SubMenu(PROJECT_COMMANDS),
     },
     CommandGroup {
+        name: "Ask",
+        kind: GroupKind::Direct {
+            id: CommandId::OpenAsk,
+            description: "open ask box",
+            shortcut: "a",
+        },
+    },
+    CommandGroup {
+        name: "Issue",
+        kind: GroupKind::SubMenu(ISSUE_COMMANDS),
+    },
+    CommandGroup {
         name: "Git",
         kind: GroupKind::SubMenu(GIT_COMMANDS),
     },
     CommandGroup {
+        name: "Voice",
+        kind: GroupKind::SubMenu(VOICE_COMMANDS),
+    },
+    CommandGroup {
         name: "Layout",
         kind: GroupKind::SubMenu(LAYOUT_COMMANDS),
+    },
+    CommandGroup {
+        name: "Log",
+        kind: GroupKind::SubMenu(LOG_COMMANDS),
     },
     CommandGroup {
         name: "Quit",
@@ -194,7 +281,7 @@ impl CommandGroup {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PromptKind {
     AddProject,
     RenameProject,
@@ -211,6 +298,7 @@ pub enum PaletteMode {
         kind: PromptKind,
         title: &'static str,
         value: String,
+        selected: usize,
     },
 }
 
@@ -311,6 +399,7 @@ impl Palette {
             kind,
             title,
             value: initial,
+            selected: 0,
         };
     }
 }

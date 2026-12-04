@@ -29,6 +29,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
 
     app.hit.rows.clear();
+    app.hit.panes.clear();
 
     let main_area = if app.sidebar_visible {
         let width = app.sidebar_width.min(body.width.saturating_sub(20));
@@ -50,8 +51,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_toast(frame, frame.area(), toast);
     }
 
-    if let Some(palette) = &app.palette {
+    if let Some(dict) = &app.dictation {
+        draw_dictation(frame, frame.area(), dict);
+    } else if let Some(palette) = &app.palette {
         draw_palette(frame, frame.area(), app, palette);
+    } else if let Some(modal) = &app.issue_modal {
+        draw_issues_modal(frame, frame.area(), modal);
+    } else if let Some(scroll) = app.log_view_scroll {
+        draw_log(frame, frame.area(), &app.log, scroll);
     } else if let Some(diff) = &app.diff_view {
         draw_diff(frame, frame.area(), diff);
     } else if app.show_keys {
@@ -127,7 +134,9 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     let current = app.current_row();
 
     for (idx, project) in app.projects.iter().enumerate() {
+        let home_row = SidebarRow::ProjectHome(idx);
         let proj_row = SidebarRow::Project(idx);
+        let home_selected = current == Some(home_row);
         let proj_selected = current == Some(proj_row);
         let color = project.color();
         let display_path = project.display_path();
@@ -147,15 +156,37 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
             ""
         };
 
-        let proj_start = lines.len() as u16;
+        let home_start = lines.len() as u16;
+        if home_selected {
+            let used = 4 + project.name.chars().count();
+            let pad = " ".repeat(row_width.saturating_sub(used));
+            lines.push(Line::from(vec![
+                Span::styled("▌", Style::new().fg(color).bg(SELECT_BG)),
+                Span::styled(" ● ", Style::new().fg(color).bg(SELECT_BG)),
+                Span::styled(
+                    format!("{}{pad}", project.name),
+                    Style::new()
+                        .fg(color)
+                        .bg(SELECT_BG)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled(" ● ", Style::new().fg(color)),
+                Span::styled(
+                    &project.name,
+                    Style::new().fg(color).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        }
+        let home_end = lines.len() as u16;
+        raw_rows.push((home_start, home_end, home_row));
+        if home_selected {
+            selected_span = Some((home_start, home_end));
+        }
 
-        lines.push(Line::from(vec![
-            Span::styled(" ● ", Style::new().fg(color)),
-            Span::styled(
-                &project.name,
-                Style::new().fg(color).add_modifier(Modifier::BOLD),
-            ),
-        ]));
+        let proj_start = lines.len() as u16;
 
         if proj_selected {
             let folder_prefix = format!("  {caret} ");
@@ -297,28 +328,20 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
 }
 
 fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
-    let [tab_bar, pane] =
+    if app.selected_home {
+        draw_project_home(frame, area, app);
+        return;
+    }
+
+    let [tab_bar, panes_area] =
         Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
 
-    let (title_text, title_color, subtitle) = match app.selected_project() {
-        Some(p) => {
-            let sub = if let Some(s) = app.active_session() {
-                let all = app.sessions_for_project(&p.path);
-                if all.len() > 1 {
-                    let pos = all.iter().position(|x| x.id == s.id).unwrap_or(0) + 1;
-                    format!("{} [{pos}/{}]", s.title, all.len())
-                } else {
-                    s.title.clone()
-                }
-            } else {
-                p.display_path()
-            };
-            (p.name.clone(), p.color(), sub)
-        }
+    let (title_text, title_color, fallback_sub) = match app.selected_project() {
+        Some(p) => (p.name.clone(), p.color(), p.display_path()),
         None => ("paty".into(), ACCENT, "No projects yet".into()),
     };
 
-    let pill = Line::from(vec![
+    let mut pill_spans = vec![
         Span::raw(" "),
         Span::styled(PILL_LEFT, Style::new().fg(title_color)),
         Span::styled(
@@ -329,66 +352,289 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(PILL_RIGHT, Style::new().fg(title_color)),
-    ]);
-    frame.render_widget(Paragraph::new(pill), tab_bar);
+    ];
+    if app.split_panes {
+        pill_spans.push(Span::styled("  panes", Style::new().fg(TEXT_DIM)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(pill_spans)), tab_bar);
 
-    let border_color = if app.focus == Focus::Terminal {
+    let visible_ids = app.visible_terminal_ids();
+    if visible_ids.is_empty() {
+        let pane_title = Line::from(vec![
+            Span::styled(" ● ", Style::new().fg(title_color)),
+            Span::styled(
+                format!("{fallback_sub} "),
+                Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(BORDER_DIM))
+            .title(pane_title);
+        let inner = block.inner(panes_area);
+        frame.render_widget(block, panes_area);
+        app.default_pane_size = (inner.height, inner.width);
+
+        let hint = Line::from(vec![
+            Span::styled(" Press ", Style::new().fg(TEXT_DIM)),
+            Span::styled(
+                "Enter",
+                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" to open a terminal in this folder", Style::new().fg(TEXT_DIM)),
+        ]);
+        frame.render_widget(Paragraph::new(hint), inner);
+        return;
+    }
+
+    let constraints: Vec<Constraint> = visible_ids
+        .iter()
+        .map(|_| Constraint::Ratio(1, visible_ids.len() as u32))
+        .collect();
+    let rects = Layout::horizontal(constraints).split(panes_area);
+    let active_id = app.active_terminal_id();
+    let total_in_project = app
+        .selected_project()
+        .map(|p| app.sessions_for_project(&p.path).len())
+        .unwrap_or(0);
+
+    for (idx, &id) in visible_ids.iter().enumerate() {
+        let pane_rect = rects[idx];
+        let is_active = Some(id) == active_id;
+        let is_focused = app.focus == Focus::Terminal && is_active;
+
+        let subtitle = app
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| {
+                if !app.split_panes && total_in_project > 1 {
+                    let pos = app
+                        .selected_project()
+                        .map(|p| {
+                            app.sessions_for_project(&p.path)
+                                .iter()
+                                .position(|x| x.id == id)
+                                .unwrap_or(0)
+                                + 1
+                        })
+                        .unwrap_or(1);
+                    format!("{} [{pos}/{total_in_project}]", s.title)
+                } else {
+                    s.title.clone()
+                }
+            })
+            .unwrap_or_else(|| fallback_sub.clone());
+
+        let border_color = if is_focused { ACCENT } else { BORDER_DIM };
+        let pane_title = Line::from(vec![
+            Span::styled(" ● ", Style::new().fg(title_color)),
+            Span::styled(
+                format!("{subtitle} "),
+                Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+            ),
+        ]);
+
+        let mut block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(border_color))
+            .title(pane_title);
+
+        let scroll_offset = app.frames.get(&id).map(|f| f.scroll_offset).unwrap_or(0);
+        if scroll_offset > 0 {
+            block = block.title_top(
+                Line::from(Span::styled(
+                    format!(" ↑ {scroll_offset} lines "),
+                    Style::new().fg(WARN_COLOR).add_modifier(Modifier::BOLD),
+                ))
+                .right_aligned(),
+            );
+        } else if is_focused {
+            let hint = if visible_ids.len() > 1 {
+                " Ctrl+H/L switch "
+            } else {
+                " Ctrl+A sidebar "
+            };
+            block = block.title_top(
+                Line::from(Span::styled(hint, Style::new().fg(TEXT_DIM))).right_aligned(),
+            );
+        }
+
+        let inner = block.inner(pane_rect);
+        frame.render_widget(block, pane_rect);
+
+        app.hit.panes.push((pane_rect, inner, id));
+        app.sync_pane_size(id, inner.height, inner.width);
+
+        let show_cursor = is_focused && app.palette.is_none() && app.diff_view.is_none();
+        if let Some(term_frame) = app.frames.get(&id) {
+            term::render_frame(term_frame, frame, inner, show_cursor);
+        }
+    }
+}
+
+fn draw_project_home(frame: &mut Frame, area: Rect, app: &mut App) {
+    app.sync_home_ask();
+
+    let (proj_name, proj_path, proj_color, git_branch, term_count) = match app.selected_project() {
+        Some(p) => {
+            let branch = app.git.get(&p.path).map(|g| {
+                if g.dirty {
+                    format!("{} *", g.branch)
+                } else {
+                    g.branch
+                }
+            });
+            let count = app.sessions_for_project(&p.path).len();
+            (p.name.clone(), p.display_path(), p.color(), branch, count)
+        }
+        None => ("paty".into(), String::new(), ACCENT, None, 0),
+    };
+
+    let has_turns = app
+        .ask_box
+        .as_ref()
+        .is_some_and(|a| !a.turns.is_empty() || a.is_busy());
+    let ask_pct = if has_turns { 58 } else { 32 };
+    let [top_area, ask_area] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Percentage(ask_pct)]).areas(area);
+
+    let mut top_lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!(" {proj_name}"),
+                Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("  {proj_path}"), Style::new().fg(TEXT_DIM)),
+        ]),
+        Line::from(""),
+    ];
+
+    if let Some(branch) = git_branch {
+        top_lines.push(Line::from(vec![
+            Span::styled(" branch: ", Style::new().fg(TEXT_DIM)),
+            Span::styled(branch, Style::new().fg(proj_color)),
+        ]));
+    } else {
+        top_lines.push(Line::from(Span::styled(
+            " plain workspace folder (multi-repo supported)",
+            Style::new().fg(TEXT_DIM),
+        )));
+    }
+    top_lines.push(Line::from(vec![
+        Span::styled(" terminals: ", Style::new().fg(TEXT_DIM)),
+        Span::styled(format!("{term_count} open"), Style::new().fg(Color::White)),
+        Span::styled("   (press n in sidebar to open a new one)", Style::new().fg(TEXT_DIM)),
+    ]));
+    if let Some(repo) = crate::issues::load_repo() {
+        top_lines.push(Line::from(vec![
+            Span::styled(" personal issues: ", Style::new().fg(TEXT_DIM)),
+            Span::styled(repo, Style::new().fg(OK_COLOR)),
+            Span::styled("   (press i in sidebar)", Style::new().fg(TEXT_DIM)),
+        ]));
+    }
+
+    frame.render_widget(Paragraph::new(top_lines), top_area);
+
+    let ask_border = if app.focus == Focus::Ask {
         ACCENT
     } else {
         BORDER_DIM
     };
-
-    let pane_title = Line::from(vec![
-        Span::styled(" ● ", Style::new().fg(title_color)),
-        Span::styled(
-            format!("{subtitle} "),
-            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
-        ),
-    ]);
-
-    let mut block = Block::bordered()
+    let ask_block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(border_color))
-        .title(pane_title);
-
-    let scroll_offset = app
-        .active_frame
-        .as_ref()
-        .map(|f| f.scroll_offset)
-        .unwrap_or(0);
-
-    if scroll_offset > 0 {
-        block = block.title_top(
+        .border_style(Style::new().fg(ask_border))
+        .title(Span::styled(
+            " Ask ",
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+        ))
+        .title_top(
             Line::from(Span::styled(
-                format!(" ↑ {scroll_offset} lines "),
-                Style::new().fg(WARN_COLOR).add_modifier(Modifier::BOLD),
+                format!(" {proj_path} "),
+                Style::new().fg(WARN_COLOR),
             ))
             .right_aligned(),
         );
-    } else if app.focus == Focus::Terminal {
-        block = block.title_top(
-            Line::from(Span::styled(" Ctrl+A sidebar ", Style::new().fg(TEXT_DIM)))
-                .right_aligned(),
+    let ask_inner = ask_block.inner(ask_area);
+    frame.render_widget(ask_block, ask_area);
+
+    let [history_area, input_line, hint_line] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(ask_inner);
+
+    if let Some(ask) = &app.ask_box {
+        let mut lines: Vec<Line> = Vec::new();
+        if ask.turns.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!(" Ask anything about `{proj_name}` or manage your personal issues."),
+                Style::new().fg(TEXT_DIM),
+            )));
+        } else {
+            for turn in &ask.turns {
+                match turn.role.as_str() {
+                    "you" => {
+                        lines.push(Line::from(vec![
+                            Span::styled(" > ", Style::new().fg(TEXT_DIM)),
+                            Span::styled(turn.text.as_str(), Style::new().fg(ACCENT)),
+                        ]));
+                    }
+                    "error" => {
+                        lines.push(Line::from(Span::styled(
+                            format!(" {}", turn.text),
+                            Style::new().fg(WARN_COLOR),
+                        )));
+                    }
+                    _ => {
+                        for tl in turn.text.lines() {
+                            lines.push(Line::from(Span::styled(
+                                format!(" {tl}"),
+                                Style::new().fg(Color::White),
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        if ask.is_busy() {
+            lines.push(Line::from(Span::styled(
+                " thinking...",
+                Style::new().fg(CYAN).add_modifier(Modifier::ITALIC),
+            )));
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .scroll((ask.scroll, 0)),
+            history_area,
+        );
+
+        let cursor = if app.focus == Focus::Ask { "_" } else { "" };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" > ", Style::new().fg(TEXT_DIM)),
+                Span::styled(ask.input.as_str(), Style::new().fg(Color::White)),
+                Span::styled(cursor, Style::new().fg(ACCENT)),
+            ])),
+            input_line,
         );
     }
 
-    let inner = block.inner(pane);
-    frame.render_widget(block, pane);
-
-    app.hit.term_inner = inner;
-    app.sync_pane_size(inner.height, inner.width);
-
-    let show_cursor = app.focus == Focus::Terminal && app.palette.is_none();
-    if let Some(term_frame) = &app.active_frame {
-        term::render_frame(term_frame, frame, inner, show_cursor);
-    } else {
-        let hint = Line::from(vec![
-            Span::styled(" Press ", Style::new().fg(TEXT_DIM)),
-            Span::styled("Enter", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
-            Span::styled(" to open a terminal in this folder", Style::new().fg(TEXT_DIM)),
-        ]);
-        frame.render_widget(Paragraph::new(hint), inner);
-    }
+    let hints = Line::from(vec![
+        Span::styled(" <ENTER>", Style::new().fg(ACCENT)),
+        Span::styled(" Send · ", Style::new().fg(TEXT_DIM)),
+        Span::styled("<Ctrl+N/P>", Style::new().fg(ACCENT)),
+        Span::styled(" Scroll · ", Style::new().fg(TEXT_DIM)),
+        Span::styled("<Ctrl+V>", Style::new().fg(ACCENT)),
+        Span::styled(" Dictate · ", Style::new().fg(TEXT_DIM)),
+        Span::styled("<Ctrl+L>", Style::new().fg(ACCENT)),
+        Span::styled(" Clear · ", Style::new().fg(TEXT_DIM)),
+        Span::styled("<ESC>", Style::new().fg(ACCENT)),
+        Span::styled(" Sidebar", Style::new().fg(TEXT_DIM)),
+    ]);
+    frame.render_widget(Paragraph::new(hints), hint_line);
 }
 
 fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App) {
@@ -420,7 +666,9 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App) {
             Style::new().fg(p.color()).add_modifier(Modifier::BOLD),
         ));
         left_spans.push(Span::styled(" › ", Style::new().fg(TEXT_DIM)));
-        if let Some(s) = session {
+        if app.selected_home {
+            left_spans.push(Span::styled("home", Style::new().fg(TEXT_DIM)));
+        } else if let Some(s) = session {
             let (mark, mark_color) = if s.busy {
                 ("●", OK_COLOR)
             } else {
@@ -720,7 +968,12 @@ fn draw_palette(frame: &mut Frame, root: Rect, app: &App, palette: &Palette) {
             ]);
             frame.render_widget(Paragraph::new(hints), footer_area);
         }
-        PaletteMode::Prompt { title, value, .. } => {
+        PaletteMode::Prompt {
+            kind,
+            title,
+            value,
+            selected,
+        } => {
             let prompt_block = Block::bordered()
                 .border_style(Style::new().fg(BORDER_DIM))
                 .title(Span::styled(
@@ -729,23 +982,485 @@ fn draw_palette(frame: &mut Frame, root: Rect, app: &App, palette: &Palette) {
                 ));
             let prompt_inner = prompt_block.inner(list_area);
             frame.render_widget(prompt_block, list_area);
+
+            if *kind == crate::palette::PromptKind::AddProject {
+                let matches = crate::store::complete_folders(value);
+                if matches.is_empty() {
+                    frame.render_widget(
+                        Paragraph::new(Span::styled(
+                            " No matching folders found.",
+                            Style::new().fg(TEXT_DIM),
+                        )),
+                        prompt_inner,
+                    );
+                } else {
+                    let row_w = prompt_inner.width as usize;
+                    let mut rows = Vec::new();
+                    for (idx, dir) in matches.iter().enumerate() {
+                        let is_sel = idx == *selected;
+                        let bg = if is_sel { SELECT_BG } else { Color::Reset };
+                        let label = format!(" {}", crate::store::format_with_tilde(dir));
+                        let pad = " ".repeat(row_w.saturating_sub(label.chars().count() + 1));
+                        rows.push(Line::from(vec![
+                            Span::styled(
+                                if is_sel { "▌" } else { " " },
+                                Style::new().fg(ACCENT).bg(bg),
+                            ),
+                            Span::styled(
+                                format!("{label}{pad}"),
+                                Style::new()
+                                    .fg(if is_sel { Color::White } else { TEXT_DIM })
+                                    .bg(bg),
+                            ),
+                        ]));
+                    }
+                    let scroll = (*selected as u16)
+                        .saturating_sub(prompt_inner.height.saturating_sub(2));
+                    frame.render_widget(Paragraph::new(rows).scroll((scroll, 0)), prompt_inner);
+                }
+
+                draw_palette_input(frame, input_area, &format!(" {title} "), value, "<ENTER> Add");
+
+                let hints = Line::from(vec![
+                    Span::styled(" <↓↑>", Style::new().fg(ACCENT)),
+                    Span::styled(" - Move, ", Style::new().fg(TEXT_DIM)),
+                    Span::styled("<TAB>", Style::new().fg(ACCENT)),
+                    Span::styled(" - Open dir, ", Style::new().fg(TEXT_DIM)),
+                    Span::styled("<ENTER>", Style::new().fg(ACCENT)),
+                    Span::styled(" - Add, ", Style::new().fg(TEXT_DIM)),
+                    Span::styled("<ESC>", Style::new().fg(ACCENT)),
+                    Span::styled(" - Back", Style::new().fg(TEXT_DIM)),
+                ]);
+                frame.render_widget(Paragraph::new(hints), footer_area);
+            } else {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        " Type below and press Enter to confirm.",
+                        Style::new().fg(TEXT_DIM),
+                    )),
+                    prompt_inner,
+                );
+
+                draw_palette_input(frame, input_area, &format!(" {title} "), value, "<ENTER> Save");
+
+                let hints = Line::from(vec![
+                    Span::styled(" <ENTER>", Style::new().fg(ACCENT)),
+                    Span::styled(" - Confirm, ", Style::new().fg(TEXT_DIM)),
+                    Span::styled("<ESC>", Style::new().fg(ACCENT)),
+                    Span::styled(" - Back", Style::new().fg(TEXT_DIM)),
+                ]);
+                frame.render_widget(Paragraph::new(hints), footer_area);
+            }
+        }
+    }
+}
+
+fn draw_log(frame: &mut Frame, root: Rect, log: &crate::log::EventLog, scroll: u16) {
+    let width = 84.min(root.width.saturating_sub(4));
+    let height = 22.min(root.height.saturating_sub(4));
+    let area = Rect {
+        x: root.x + (root.width.saturating_sub(width)) / 2,
+        y: root.y + (root.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, area);
+
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Span::styled(
+            format!(" Log ({}) ", log.entries.len()),
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+        ))
+        .title_top(
+            Line::from(Span::styled(" ~/.config/paty/paty.log ", Style::new().fg(TEXT_DIM)))
+                .right_aligned(),
+        )
+        .title_bottom(
+            Line::from(Span::styled(
+                " j/k scroll · y Yank · c Clear · <ESC> Close ",
+                Style::new().fg(TEXT_DIM),
+            ))
+            .right_aligned(),
+        );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if log.entries.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled("  No log entries yet.", Style::new().fg(TEXT_DIM))),
+            inner,
+        );
+        return;
+    }
+
+    let lines: Vec<Line> = log
+        .entries
+        .iter()
+        .map(|e| {
+            let lvl_color = if e.level == "WARN" { WARN_COLOR } else { OK_COLOR };
+            Line::from(vec![
+                Span::styled(format!(" {} ", e.time), Style::new().fg(TEXT_DIM)),
+                Span::styled(
+                    format!("{:<4} ", e.level),
+                    Style::new().fg(lvl_color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(e.message.as_str(), Style::new().fg(Color::White)),
+            ])
+        })
+        .collect();
+
+    let visible = inner.height;
+    let clamped = scroll.min(lines.len().saturating_sub(visible as usize) as u16);
+    frame.render_widget(Paragraph::new(lines).scroll((clamped, 0)), inner);
+}
+
+fn draw_dictation(frame: &mut Frame, root: Rect, dict: &crate::voice::Dictation) {
+    let width = 70.min(root.width.saturating_sub(4));
+    let height = 10.min(root.height.saturating_sub(4));
+    let area = Rect {
+        x: root.x + (root.width.saturating_sub(width)) / 2,
+        y: root.y + (root.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, area);
+
+    let secs = dict.started.elapsed().as_secs();
+    let timer = format!("{}:{:02}", secs / 60, secs % 60);
+    let bars = level_bars(dict.level);
+
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Span::styled(
+            " Dictate (Parakeet EN) ",
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+        ))
+        .title_top(
+            Line::from(vec![
+                Span::styled(" ● ", Style::new().fg(Color::Rgb(247, 118, 142))),
+                Span::styled(format!("{timer} {bars} "), Style::new().fg(OK_COLOR)),
+            ])
+            .right_aligned(),
+        )
+        .title_bottom(
+            Line::from(Span::styled(
+                " <ENTER> Stop & Insert · <ESC> Cancel ",
+                Style::new().fg(TEXT_DIM),
+            ))
+            .right_aligned(),
+        );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!(" {}", dict.status),
+            Style::new().fg(TEXT_DIM),
+        )),
+        Line::from(""),
+    ];
+    if !dict.words.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(" {}", dict.words),
+            Style::new().fg(Color::White),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn level_bars(level: f32) -> String {
+    let scaled = (level * 12.0).clamp(0.0, 1.0);
+    let glyphs = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let idx = ((scaled * (glyphs.len() - 1) as f32).round() as usize).min(glyphs.len() - 1);
+    let mut out = String::new();
+    for i in 0..4 {
+        let step = idx.saturating_sub(3 - i);
+        out.push(glyphs[step]);
+    }
+    out
+}
+
+fn draw_issues_modal(frame: &mut Frame, root: Rect, modal: &crate::app::IssueModal) {
+    use crate::app::IssueModal;
+
+    let width = 76.min(root.width.saturating_sub(4));
+    let height = 20.min(root.height.saturating_sub(4));
+    let area = Rect {
+        x: root.x + (root.width.saturating_sub(width)) / 2,
+        y: root.y + (root.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, area);
+
+    match modal {
+        IssueModal::PickRepo {
+            repos,
+            query,
+            selected,
+        } => {
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(ACCENT))
+                .title(Span::styled(
+                    " Personal Issues — Choose Repository ",
+                    Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+                ))
+                .title_bottom(
+                    Line::from(Span::styled(
+                        " Type to filter · ↑/↓ move · <ENTER> Select · <ESC> Close ",
+                        Style::new().fg(TEXT_DIM),
+                    ))
+                    .right_aligned(),
+                );
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+
+            let [tip_area, list_area, input_area] = Layout::vertical([
+                Constraint::Length(2),
+                Constraint::Fill(1),
+                Constraint::Length(3),
+            ])
+            .areas(inner);
+
             frame.render_widget(
-                Paragraph::new(Span::styled(
-                    " Type below and press Enter to confirm.",
-                    Style::new().fg(TEXT_DIM),
-                )),
-                prompt_inner,
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        " Tip: ",
+                        Style::new().fg(WARN_COLOR).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "prefer a private repository so your personal issues stay private.",
+                        Style::new().fg(TEXT_DIM),
+                    ),
+                ])),
+                tip_area,
             );
 
-            draw_palette_input(frame, input_area, &format!(" {title} "), value, "<ENTER> Save");
+            let q = query.trim().to_ascii_lowercase();
+            let filtered: Vec<&crate::issues::RepoEntry> = repos
+                .iter()
+                .filter(|r| {
+                    q.is_empty()
+                        || q.split_whitespace()
+                            .all(|w| r.name_with_owner.to_ascii_lowercase().contains(w))
+                })
+                .collect();
 
-            let hints = Line::from(vec![
-                Span::styled(" <ENTER>", Style::new().fg(ACCENT)),
-                Span::styled(" - Confirm, ", Style::new().fg(TEXT_DIM)),
-                Span::styled("<ESC>", Style::new().fg(ACCENT)),
-                Span::styled(" - Back", Style::new().fg(TEXT_DIM)),
-            ]);
-            frame.render_widget(Paragraph::new(hints), footer_area);
+            let mut lines = Vec::new();
+            let create_sel = *selected == 0;
+            let bg0 = if create_sel { SELECT_BG } else { Color::Reset };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if create_sel { "▌ " } else { "  " },
+                    Style::new().fg(OK_COLOR).bg(bg0),
+                ),
+                Span::styled(
+                    "+ Create new private repository...",
+                    Style::new().fg(OK_COLOR).bg(bg0).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+
+            for (i, repo) in filtered.iter().enumerate() {
+                let row_idx = i + 1;
+                let is_sel = *selected == row_idx;
+                let bg = if is_sel { SELECT_BG } else { Color::Reset };
+                let badge = if repo.is_private { "private" } else { "public" };
+                let badge_color = if repo.is_private { OK_COLOR } else { WARN_COLOR };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        if is_sel { "▌ " } else { "  " },
+                        Style::new().fg(ACCENT).bg(bg),
+                    ),
+                    Span::styled(
+                        &repo.name_with_owner,
+                        Style::new().fg(Color::White).bg(bg),
+                    ),
+                    Span::styled(format!("  [{badge}]"), Style::new().fg(badge_color).bg(bg)),
+                ]));
+            }
+
+            let scroll = (*selected as u16).saturating_sub(list_area.height.saturating_sub(2));
+            frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), list_area);
+
+            draw_palette_input(
+                frame,
+                input_area,
+                &format!(" Search ({}/{}) ", filtered.len(), repos.len()),
+                query,
+                "<ENTER> Select",
+            );
+        }
+        IssueModal::CreateRepo { value } => {
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(ACCENT))
+                .title(Span::styled(
+                    " Create Private Repository ",
+                    Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+                ))
+                .title_bottom(
+                    Line::from(Span::styled(
+                        " <ENTER> Create private repo · <ESC> Back ",
+                        Style::new().fg(TEXT_DIM),
+                    ))
+                    .right_aligned(),
+                );
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+
+            let [info, input] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(3)]).areas(inner);
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        " Creates a new PRIVATE GitHub repo under your account for personal issues.",
+                        Style::new().fg(TEXT_DIM),
+                    )),
+                    Line::from(Span::styled(
+                        " Example: personal-issues",
+                        Style::new().fg(TEXT_DIM),
+                    )),
+                ]),
+                info,
+            );
+            draw_palette_input(frame, input, " Repository name ", value, "<ENTER> Create");
+        }
+        IssueModal::List {
+            repo,
+            items,
+            selected,
+        } => {
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(ACCENT))
+                .title(Span::styled(
+                    format!(" Personal Issues · {repo} "),
+                    Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+                ))
+                .title_top(
+                    Line::from(Span::styled(
+                        format!(" {} open ", items.len()),
+                        Style::new().fg(OK_COLOR),
+                    ))
+                    .right_aligned(),
+                )
+                .title_bottom(
+                    Line::from(Span::styled(
+                        " n New · c Comment · x Close · o Open · s Repo · r Refresh · <ESC> Close ",
+                        Style::new().fg(TEXT_DIM),
+                    ))
+                    .right_aligned(),
+                );
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+
+            if items.is_empty() {
+                frame.render_widget(
+                    Paragraph::new(vec![
+                        Line::from(""),
+                        Line::from(vec![
+                            Span::styled("  No open issues yet. Press ", Style::new().fg(TEXT_DIM)),
+                            Span::styled("n", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                            Span::styled(" to create one.", Style::new().fg(TEXT_DIM)),
+                        ]),
+                    ]),
+                    inner,
+                );
+                return;
+            }
+
+            let mut lines = Vec::new();
+            for (idx, item) in items.iter().enumerate() {
+                let is_sel = idx == *selected;
+                let bg = if is_sel { SELECT_BG } else { Color::Reset };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        if is_sel { "▌ " } else { "  " },
+                        Style::new().fg(ACCENT).bg(bg),
+                    ),
+                    Span::styled(
+                        format!("#{:<4} ", item.number),
+                        Style::new().fg(WARN_COLOR).bg(bg).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(&item.title, Style::new().fg(Color::White).bg(bg)),
+                ]));
+            }
+            let scroll = (*selected as u16).saturating_sub(inner.height.saturating_sub(2));
+            frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
+        }
+        IssueModal::NewIssue { repo, value } => {
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(ACCENT))
+                .title(Span::styled(
+                    format!(" New Issue · {repo} "),
+                    Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+                ))
+                .title_bottom(
+                    Line::from(Span::styled(
+                        " <ENTER> Create · <ESC> Back ",
+                        Style::new().fg(TEXT_DIM),
+                    ))
+                    .right_aligned(),
+                );
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+
+            let [info, input] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(3)]).areas(inner);
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        " Filed in your personal issues repo with the current project tagged.",
+                        Style::new().fg(TEXT_DIM),
+                    )),
+                ]),
+                info,
+            );
+            draw_palette_input(frame, input, " Issue title ", value, "<ENTER> Create");
+        }
+        IssueModal::Comment {
+            repo,
+            number,
+            title,
+            value,
+        } => {
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(ACCENT))
+                .title(Span::styled(
+                    format!(" Comment on #{number} · {repo} "),
+                    Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+                ))
+                .title_bottom(
+                    Line::from(Span::styled(
+                        " <ENTER> Post · <ESC> Back ",
+                        Style::new().fg(TEXT_DIM),
+                    ))
+                    .right_aligned(),
+                );
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+
+            let [info, input] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(3)]).areas(inner);
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        format!(" #{number} {title}"),
+                        Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+                    )),
+                ]),
+                info,
+            );
+            draw_palette_input(frame, input, " Comment ", value, "<ENTER> Post");
         }
     }
 }
@@ -865,7 +1580,7 @@ fn draw_diff(frame: &mut Frame, root: Rect, diff: &crate::app::DiffView) {
 
 fn draw_keys(frame: &mut Frame, root: Rect) {
     let width = 58.min(root.width.saturating_sub(4));
-    let height = 24.min(root.height.saturating_sub(4));
+    let height = 30.min(root.height.saturating_sub(4));
     let area = Rect {
         x: root.x + (root.width.saturating_sub(width)) / 2,
         y: root.y + (root.height.saturating_sub(height)) / 2,
@@ -896,9 +1611,15 @@ fn draw_keys(frame: &mut Frame, root: Rect) {
         ("Space, h / l", "Fold / unfold project"),
         ("Enter", "Open or focus terminal"),
         ("n", "New terminal in project"),
+        ("r", "Rename selected project / terminal"),
+        ("p", "Toggle side-by-side panes"),
         ("x", "Close selected terminal"),
-        ("d", "Remove project from sidebar"),
+        ("d / u", "Remove project / undo remove"),
         ("D", "Show git diff panel"),
+        ("i", "Open personal issues"),
+        ("a", "Open Ask assistant box"),
+        ("v", "Dictate (speech to text)"),
+        ("L", "Open internal event log"),
         ("Ctrl+A / Ctrl+H/L", "Swap focus (sidebar ↔ terminal)"),
         ("Ctrl+Q", "Toggle sidebar"),
         ("Alt+= / Alt+-", "Grow / shrink sidebar"),

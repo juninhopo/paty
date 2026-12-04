@@ -135,10 +135,15 @@ impl TerminalSession {
                         if let Ok(mut ts) = activity_bg.lock() {
                             *ts = Instant::now();
                         }
-                        if contains_attention_signal(chunk)
+                        if let Some(msg) = extract_attention_signal(chunk)
                             && !attention_bg.swap(true, Ordering::Relaxed)
                         {
-                            send_os_notification(&notify_title);
+                            let chat_title = parser_bg
+                                .lock()
+                                .ok()
+                                .map(|p| p.screen().title().trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            send_os_notification(&notify_title, chat_title.as_deref(), msg.as_deref());
                         }
                     }
                 }
@@ -483,11 +488,21 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn contains_attention_signal(chunk: &[u8]) -> bool {
-    if chunk.windows(4).any(|w| w == b"\x1b]9;" || w == b"\x1b]99")
-        || chunk.windows(6).any(|w| w == b"\x1b]777;")
-    {
-        return true;
+/// Returns `Some(optional_message)` when a terminal/agent requests attention via OSC 9/99/777 or BEL.
+fn extract_attention_signal(chunk: &[u8]) -> Option<Option<String>> {
+    if let Some(msg) = extract_osc_body(chunk, b"\x1b]9;") {
+        return Some(if msg.is_empty() { None } else { Some(msg) });
+    }
+    if let Some(msg) = extract_osc_body(chunk, b"\x1b]777;notify;") {
+        let cleaned = msg.replace(';', " — ");
+        return Some(if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        });
+    }
+    if chunk.windows(4).any(|w| w == b"\x1b]99") {
+        return Some(None);
     }
 
     // Walk bytes to distinguish a standalone BEL (0x07) from an OSC terminator (ESC ] ... 0x07).
@@ -505,30 +520,89 @@ fn contains_attention_signal(chunk: &[u8]) -> bool {
             in_osc = true;
             i += 1;
         } else if chunk[i] == 0x07 {
-            return true;
+            return Some(None);
         }
         i += 1;
     }
-    false
+    None
 }
 
-fn send_os_notification(project: &str) {
-    let body = format!("{project} needs your attention");
+fn extract_osc_body(chunk: &[u8], prefix: &[u8]) -> Option<String> {
+    let pos = chunk.windows(prefix.len()).position(|w| w == prefix)?;
+    let rest = &chunk[pos + prefix.len()..];
+    let end = rest
+        .iter()
+        .position(|&b| b == 0x07 || b == 0x1b)
+        .unwrap_or(rest.len());
+    Some(String::from_utf8_lossy(&rest[..end]).trim().to_string())
+}
+
+fn send_os_notification(project: &str, chat_title: Option<&str>, message: Option<&str>) {
+    let title = format!("paty · {project}");
+    let subtitle = chat_title
+        .map(|s| s.trim_start_matches(['*', '●', '✓', ' ']).trim().to_string())
+        .filter(|s| !s.is_empty() && s != project)
+        .unwrap_or_default();
+    let body = message
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Waiting for your input")
+        .to_string();
+    let bundle_id = env::var("__CFBundleIdentifier")
+        .ok()
+        .filter(|s| !s.is_empty());
+
     thread::spawn(move || {
         #[cfg(target_os = "macos")]
         {
-            let escaped = body.replace('\\', "\\\\").replace('"', "\\\"");
-            let script = format!("display notification \"{escaped}\" with title \"paty\"");
-            let _ = std::process::Command::new("osascript")
-                .args(["-e", &script])
+            // Prefer `terminal-notifier` when installed so the notification carries the terminal app icon
+            // and activates it on click; fall back cleanly to built-in `osascript`.
+            let mut tn = std::process::Command::new("terminal-notifier");
+            tn.args(["-title", &title, "-message", &body, "-sound", "Pop"]);
+            if !subtitle.is_empty() {
+                tn.args(["-subtitle", &subtitle]);
+            }
+            if let Some(bid) = &bundle_id {
+                tn.args(["-sender", bid, "-activate", bid]);
+            }
+            let sent = tn
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .status();
+                .status()
+                .is_ok_and(|s| s.success());
+
+            if !sent {
+                let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+                let script = if subtitle.is_empty() {
+                    format!(
+                        "display notification \"{}\" with title \"{}\" sound name \"Pop\"",
+                        esc(&body),
+                        esc(&title)
+                    )
+                } else {
+                    format!(
+                        "display notification \"{}\" with title \"{}\" subtitle \"{}\" sound name \"Pop\"",
+                        esc(&body),
+                        esc(&title),
+                        esc(&subtitle)
+                    )
+                };
+                let _ = std::process::Command::new("osascript")
+                    .args(["-e", &script])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
         }
         #[cfg(target_os = "linux")]
         {
+            let _ = bundle_id;
+            let full_body = if subtitle.is_empty() {
+                body
+            } else {
+                format!("{subtitle}\n{body}")
+            };
             let _ = std::process::Command::new("notify-send")
-                .args(["paty", &body])
+                .args([&title, &full_body])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();

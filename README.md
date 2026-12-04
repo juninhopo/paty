@@ -29,16 +29,30 @@ out of the box.
 
 - **Background daemon:** quitting with `q` detaches without killing running
   shells or agents; reopening `paty` reattaches automatically.
-- **Multiple terminals per project:** press `n` to open additional terminals in
-  the same folder and navigate them directly from the sidebar.
+- **Multiple terminals per project & panes:** press `n` to open additional
+  terminals in the same folder, navigate them from the sidebar, and press `p`
+  to view them side-by-side as panes.
+- **Project Home & Ask assistant:** click or select the project header
+  (`● name`) or press `a` to open its Project Home with a docked `Ask`
+  assistant and persistent per-project history (`~/.config/paty/ask/`).
+- **Personal issues (paty exclusive):** press `i` to choose or create a private
+  GitHub repository from inside paty and file, comment on, open, and close
+  personal issues from any folder.
+- **Local Speech-to-Text dictation:** press `v` (or `Ctrl+V` in Ask) to dictate
+  using the local `parakeet-unified-en-0.6b-Q8_0.gguf` model downloaded
+  automatically in the background to `~/.config/paty/models/`.
+- **Event log:** press `L` to inspect, yank, or clear internal events and
+  notices (`~/.config/paty/paty.log`).
 - **Mouse & scrollback:** click projects/panes, forward mouse clicks and wheel
   scroll to full-screen TUI apps (like OpenCode/vim), scroll 5000 lines of
-  shell history, and `Cmd+Click` (or `Ctrl+Click`) any URL to open it.
+  shell history (`Ctrl+K`/`Ctrl+J` or mouse wheel), and `Cmd+Click` (or
+  `Ctrl+Click`) any URL to open it.
 - **Git & worktrees:** shows the current branch and dirty marker in the
   sidebar, two-pane diff viewer (`D`), PR open/yank, and sibling worktree
   creation (`Worktree → New worktree...`).
 - **Attention alerts:** shows `!` in the sidebar and sends a native OS
-  notification when a terminal or agent requests attention.
+  notification (with chat title, message, and optional `terminal-notifier`
+  support on macOS) when a terminal or agent requests attention.
 - **Status bar telemetry:** live CPU, RAM, and Claude Code model, effort,
   context usage, and 5h/7d rate limits.
 
@@ -50,15 +64,22 @@ out of the box.
 | `g` / `G` | First / last row |
 | `J` / `K` or `Shift+↓` / `Shift+↑` | Reorder project in sidebar |
 | `Space`, `h` / `l` | Fold / unfold project |
-| `Enter` | Open or focus terminal |
+| `Enter` | Open or focus terminal / Ask |
 | `n` | New terminal in selected project |
+| `r` | Rename selected project or terminal |
+| `p` | Toggle side-by-side panes |
 | `x` | Close selected terminal |
-| `d` | Remove project from sidebar |
+| `d` / `u` | Remove project from sidebar / undo remove |
 | `D` | Open two-pane git diff viewer |
-| `Ctrl+A` / `Ctrl+H` / `Ctrl+L` | Swap focus (sidebar ↔ terminal) |
+| `i` | Open personal issues |
+| `a` | Open Project Home / Ask assistant |
+| `v` / `Ctrl+V` | Dictate (speech to text) into terminal / Ask |
+| `L` | Open internal event log |
+| `Ctrl+A` / `Ctrl+H` / `Ctrl+L` | Swap focus (sidebar ↔ panes) |
+| `Ctrl+K` / `Ctrl+J` (in terminal) | Scroll terminal history up / down (10 lines) |
+| `Ctrl+N` / `Ctrl+P` (in modals) | Navigate / scroll lists without leaving home row |
 | `Ctrl+Q` | Toggle sidebar |
 | `Alt+=` / `Alt+-` | Grow / shrink sidebar |
-| `Mouse wheel` / `Shift+PgUp/PgDn` | Scroll terminal history |
 | `Cmd+Click` / `Ctrl+Click` | Open URL under cursor |
 | `Cmd+K` / `Ctrl+K` / `m` | Open command palette |
 | `?` | Show keybindings |

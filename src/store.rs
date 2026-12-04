@@ -93,6 +93,70 @@ pub fn add_folder(projects: &mut Vec<Project>, input: &Path) -> io::Result<usize
     Ok(projects.len() - 1)
 }
 
+pub fn complete_folders(raw: &str) -> Vec<PathBuf> {
+    let trimmed = raw.trim();
+    let expanded = expand_tilde(if trimmed.is_empty() { "~/" } else { trimmed });
+    let ends_with_sep = trimmed.ends_with('/') || trimmed.ends_with(std::path::MAIN_SEPARATOR);
+
+    let (parent, query) = if ends_with_sep && expanded.is_dir() {
+        (expanded, String::new())
+    } else {
+        let p = expanded
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let q = expanded
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        (p, q)
+    };
+
+    let Ok(entries) = fs::read_dir(&parent) else {
+        return Vec::new();
+    };
+
+    let mut starts = Vec::new();
+    let mut contains = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        if name.starts_with('.') && !query.starts_with('.') {
+            continue;
+        }
+        let low = name.to_ascii_lowercase();
+        if query.is_empty() || low.starts_with(&query) {
+            starts.push(path);
+        } else if low.contains(&query) {
+            contains.push(path);
+        }
+    }
+
+    starts.sort();
+    contains.sort();
+    starts.extend(contains);
+    starts.truncate(30);
+    starts
+}
+
+pub fn format_with_tilde(path: &Path) -> String {
+    if let Some(home) = home_dir()
+        && let Ok(rel) = path.strip_prefix(&home)
+    {
+        if rel.as_os_str().is_empty() {
+            return "~".into();
+        }
+        return format!("~/{}", rel.display());
+    }
+    path.display().to_string()
+}
+
 pub fn expand_tilde(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("~/")
