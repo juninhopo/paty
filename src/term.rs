@@ -213,6 +213,55 @@ impl TerminalSession {
         }
     }
 
+    pub fn mouse_event(&mut self, code: u8, col: u16, row: u16, pressed: bool) {
+        let wants_mouse = self
+            .parser
+            .lock()
+            .ok()
+            .is_some_and(|p| p.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None);
+        if !wants_mouse {
+            return;
+        }
+        let x = col.saturating_add(1);
+        let y = row.saturating_add(1);
+        let suffix = if pressed { 'M' } else { 'm' };
+        let seq = format!("\x1b[<{code};{x};{y}{suffix}");
+        let _ = self.writer.write_all(seq.as_bytes());
+        let _ = self.writer.flush();
+    }
+
+    pub fn scroll_with_mouse(&mut self, delta: isize, col: u16, row: u16) {
+        let mode = self.parser.lock().ok().map(|p| {
+            let s = p.screen();
+            (s.mouse_protocol_mode(), s.alternate_screen())
+        });
+
+        match mode {
+            Some((m, _)) if m != vt100::MouseProtocolMode::None => {
+                let button = if delta > 0 { 64 } else { 65 };
+                let x = col.saturating_add(1);
+                let y = row.saturating_add(1);
+                let seq = format!("\x1b[<{button};{x};{y}M");
+                let _ = self.writer.write_all(seq.as_bytes());
+                let _ = self.writer.flush();
+            }
+            Some((_, true)) => {
+                let arrow = if delta > 0 { b"\x1b[A" } else { b"\x1b[B" };
+                for _ in 0..3 {
+                    let _ = self.writer.write_all(arrow);
+                }
+                let _ = self.writer.flush();
+            }
+            _ => {
+                if delta > 0 {
+                    self.scroll_up(delta as usize);
+                } else if delta < 0 {
+                    self.scroll_down(delta.unsigned_abs());
+                }
+            }
+        }
+    }
+
     pub fn scroll_up(&mut self, lines: usize) {
         if let Ok(mut p) = self.parser.lock() {
             let current = p.screen().scrollback();

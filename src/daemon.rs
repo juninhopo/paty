@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
@@ -15,8 +15,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::term::{TermFrame, TerminalSession};
 
+const PROTOCOL_VERSION: u32 = 2;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SessionSummary {
+    pub id: u32,
     pub path: PathBuf,
     pub title: String,
     pub busy: bool,
@@ -29,38 +32,52 @@ pub struct SessionSummary {
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     Ping,
-    Open {
+    New {
         path: PathBuf,
         title: String,
         rows: u16,
         cols: u16,
     },
     Close {
+        id: u32,
+    },
+    CloseProject {
         path: PathBuf,
     },
     Rename {
-        path: PathBuf,
+        id: u32,
         title: String,
     },
     Input {
-        path: PathBuf,
+        id: u32,
         bytes: Vec<u8>,
     },
     Resize {
-        path: PathBuf,
+        id: u32,
         rows: u16,
         cols: u16,
     },
     Scroll {
-        path: PathBuf,
+        id: u32,
         delta: isize,
+        #[serde(default)]
+        col: u16,
+        #[serde(default)]
+        row: u16,
+    },
+    Mouse {
+        id: u32,
+        code: u8,
+        col: u16,
+        row: u16,
+        pressed: bool,
     },
     Ack {
-        path: PathBuf,
+        id: u32,
     },
     List,
     Snapshot {
-        path: PathBuf,
+        id: u32,
     },
     Shutdown,
 }
@@ -68,9 +85,34 @@ pub enum Request {
 #[derive(Serialize, Deserialize)]
 pub enum Response {
     Ok,
+    Pong(u32),
+    Opened(u32),
     Err(String),
     Sessions(Vec<SessionSummary>),
     Frame(Option<TermFrame>),
+}
+
+struct StoredSession {
+    path: PathBuf,
+    term: TerminalSession,
+}
+
+struct ServerState {
+    next_id: u32,
+    sessions: BTreeMap<u32, StoredSession>,
+}
+
+impl ServerState {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            sessions: BTreeMap::new(),
+        }
+    }
+
+    fn reap_dead(&mut self) {
+        self.sessions.retain(|_, s| s.term.is_alive());
+    }
 }
 
 pub fn socket_path() -> PathBuf {
@@ -97,20 +139,19 @@ pub fn run_server() -> io::Result<()> {
     let listener = UnixListener::bind(&sock)?;
     listener.set_nonblocking(true)?;
 
-    let sessions: Arc<Mutex<HashMap<PathBuf, TerminalSession>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let state = Arc::new(Mutex::new(ServerState::new()));
     let shutdown = Arc::new(AtomicBool::new(false));
 
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
-                let sessions = Arc::clone(&sessions);
+                let state = Arc::clone(&state);
                 let shutdown = Arc::clone(&shutdown);
-                thread::spawn(move || handle_client(stream, sessions, shutdown));
+                thread::spawn(move || handle_client(stream, state, shutdown));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if let Ok(mut map) = sessions.lock() {
-                    map.retain(|_, t| t.is_alive());
+                if let Ok(mut st) = state.lock() {
+                    st.reap_dead();
                 }
                 thread::sleep(Duration::from_millis(50));
             }
@@ -118,8 +159,8 @@ pub fn run_server() -> io::Result<()> {
         }
     }
 
-    if let Ok(mut map) = sessions.lock() {
-        map.clear();
+    if let Ok(mut st) = state.lock() {
+        st.sessions.clear();
     }
     let _ = fs::remove_file(&sock);
     Ok(())
@@ -127,7 +168,7 @@ pub fn run_server() -> io::Result<()> {
 
 fn handle_client(
     stream: UnixStream,
-    sessions: Arc<Mutex<HashMap<PathBuf, TerminalSession>>>,
+    state: Arc<Mutex<ServerState>>,
     shutdown: Arc<AtomicBool>,
 ) {
     let _ = stream.set_nonblocking(false);
@@ -146,7 +187,7 @@ fn handle_client(
         }
 
         let response = match serde_json::from_str::<Request>(&line) {
-            Ok(req) => process_request(req, &sessions, &shutdown),
+            Ok(req) => process_request(req, &state, &shutdown),
             Err(e) => Response::Err(e.to_string()),
         };
 
@@ -165,90 +206,109 @@ fn handle_client(
 
 fn process_request(
     req: Request,
-    sessions: &Arc<Mutex<HashMap<PathBuf, TerminalSession>>>,
+    state: &Arc<Mutex<ServerState>>,
     shutdown: &Arc<AtomicBool>,
 ) -> Response {
-    let Ok(mut map) = sessions.lock() else {
+    let Ok(mut st) = state.lock() else {
         return Response::Err("lock poisoned".into());
     };
-    map.retain(|_, t| t.is_alive());
+    st.reap_dead();
 
     match req {
-        Request::Ping => Response::Ok,
-        Request::Open {
+        Request::Ping => Response::Pong(PROTOCOL_VERSION),
+        Request::New {
             path,
             title,
             rows,
             cols,
+        } => match TerminalSession::spawn(&path, title, rows, cols) {
+            Ok(term) => {
+                let id = st.next_id;
+                st.next_id += 1;
+                st.sessions.insert(id, StoredSession { path, term });
+                Response::Opened(id)
+            }
+            Err(e) => Response::Err(e.to_string()),
+        },
+        Request::Close { id } => {
+            if st.sessions.remove(&id).is_some() {
+                Response::Ok
+            } else {
+                Response::Err("no open terminal here".into())
+            }
+        }
+        Request::CloseProject { path } => {
+            st.sessions.retain(|_, s| s.path != path);
+            Response::Ok
+        }
+        Request::Rename { id, title } => {
+            if let Some(s) = st.sessions.get_mut(&id) {
+                s.term.set_custom_title(title);
+                Response::Ok
+            } else {
+                Response::Err("no open terminal here".into())
+            }
+        }
+        Request::Input { id, bytes } => {
+            if let Some(s) = st.sessions.get_mut(&id) {
+                s.term.write_raw(&bytes);
+            }
+            Response::Ok
+        }
+        Request::Resize { id, rows, cols } => {
+            if let Some(s) = st.sessions.get_mut(&id) {
+                s.term.resize(rows, cols);
+            }
+            Response::Ok
+        }
+        Request::Scroll {
+            id,
+            delta,
+            col,
+            row,
         } => {
-            if !map.contains_key(&path) {
-                match TerminalSession::spawn(&path, title, rows, cols) {
-                    Ok(term) => {
-                        map.insert(path, term);
-                    }
-                    Err(e) => return Response::Err(e.to_string()),
-                }
+            if let Some(s) = st.sessions.get_mut(&id) {
+                s.term.scroll_with_mouse(delta, col, row);
             }
             Response::Ok
         }
-        Request::Close { path } => {
-            if map.remove(&path).is_some() {
-                Response::Ok
-            } else {
-                Response::Err("no open terminal here".into())
-            }
-        }
-        Request::Rename { path, title } => {
-            if let Some(term) = map.get_mut(&path) {
-                term.set_custom_title(title);
-                Response::Ok
-            } else {
-                Response::Err("no open terminal here".into())
-            }
-        }
-        Request::Input { path, bytes } => {
-            if let Some(term) = map.get_mut(&path) {
-                term.write_raw(&bytes);
+        Request::Mouse {
+            id,
+            code,
+            col,
+            row,
+            pressed,
+        } => {
+            if let Some(s) = st.sessions.get_mut(&id) {
+                s.term.mouse_event(code, col, row, pressed);
             }
             Response::Ok
         }
-        Request::Resize { path, rows, cols } => {
-            if let Some(term) = map.get_mut(&path) {
-                term.resize(rows, cols);
-            }
-            Response::Ok
-        }
-        Request::Scroll { path, delta } => {
-            if let Some(term) = map.get_mut(&path) {
-                if delta > 0 {
-                    term.scroll_up(delta as usize);
-                } else if delta < 0 {
-                    term.scroll_down(delta.unsigned_abs());
-                }
-            }
-            Response::Ok
-        }
-        Request::Ack { path } => {
-            if let Some(term) = map.get_mut(&path) {
-                term.clear_attention();
+        Request::Ack { id } => {
+            if let Some(s) = st.sessions.get_mut(&id) {
+                s.term.clear_attention();
             }
             Response::Ok
         }
         Request::List => {
-            let list = map
+            let list = st
+                .sessions
                 .iter()
-                .map(|(path, term)| SessionSummary {
-                    path: path.clone(),
-                    title: term.display_title(),
-                    busy: term.is_busy(),
-                    idle_secs: term.idle_secs(),
-                    scroll_offset: term.scroll_offset(),
-                    needs_attention: term.needs_attention(),
+                .map(|(&id, s)| SessionSummary {
+                    id,
+                    path: s.path.clone(),
+                    title: s.term.display_title(),
+                    busy: s.term.is_busy(),
+                    idle_secs: s.term.idle_secs(),
+                    scroll_offset: s.term.scroll_offset(),
+                    needs_attention: s.term.needs_attention(),
                 })
                 .collect();
             Response::Sessions(list)
         }
-        Request::Snapshot { path } => Response::Frame(map.get(&path).map(TerminalSession::snapshot)),
+        Request::Snapshot { id } => {
+            Response::Frame(st.sessions.get(&id).map(|s| s.term.snapshot()))
+        }
         Request::Shutdown => {
             shutdown.store(true, Ordering::Relaxed);
             Response::Ok
@@ -264,8 +324,15 @@ pub struct DaemonClient {
 impl DaemonClient {
     pub fn connect_or_spawn() -> io::Result<Self> {
         let sock = socket_path();
-        if let Ok(client) = Self::connect(&sock) {
-            return Ok(client);
+        if let Ok(mut client) = Self::connect_raw(&sock) {
+            if matches!(client.call(Request::Ping), Ok(Response::Pong(v)) if v == PROTOCOL_VERSION)
+            {
+                return Ok(client);
+            }
+            // Outdated daemon from an older build: shut it down cleanly and respawn.
+            let _ = client.call(Request::Shutdown);
+            let _ = fs::remove_file(&sock);
+            thread::sleep(Duration::from_millis(80));
         }
 
         let exe = env::current_exe()?;
@@ -279,7 +346,9 @@ impl DaemonClient {
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
-            if let Ok(client) = Self::connect(&sock) {
+            if let Ok(mut client) = Self::connect_raw(&sock)
+                && matches!(client.call(Request::Ping), Ok(Response::Pong(v)) if v == PROTOCOL_VERSION)
+            {
                 return Ok(client);
             }
             thread::sleep(Duration::from_millis(25));
@@ -292,22 +361,20 @@ impl DaemonClient {
 
     pub fn stop_if_running() -> io::Result<bool> {
         let sock = socket_path();
-        let Ok(mut client) = Self::connect(&sock) else {
+        let Ok(mut client) = Self::connect_raw(&sock) else {
             return Ok(false);
         };
-        let _ = client.call(Request::Shutdown)?;
+        let _ = client.call(Request::Shutdown);
         Ok(true)
     }
 
-    fn connect(sock: &Path) -> io::Result<Self> {
+    fn connect_raw(sock: &Path) -> io::Result<Self> {
         let stream = UnixStream::connect(sock)?;
         let writer = stream.try_clone()?;
-        let mut client = Self {
+        Ok(Self {
             reader: BufReader::new(stream),
             writer,
-        };
-        client.call(Request::Ping)?;
-        Ok(client)
+        })
     }
 
     fn call(&mut self, req: Request) -> io::Result<Response> {
@@ -328,13 +395,28 @@ impl DaemonClient {
         serde_json::from_str(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
-    pub fn open(&mut self, path: &Path, title: String, rows: u16, cols: u16) -> Result<(), String> {
-        match self.call(Request::Open {
+    pub fn new_terminal(
+        &mut self,
+        path: &Path,
+        title: String,
+        rows: u16,
+        cols: u16,
+    ) -> Result<u32, String> {
+        match self.call(Request::New {
             path: path.to_path_buf(),
             title,
             rows,
             cols,
         }) {
+            Ok(Response::Opened(id)) => Ok(id),
+            Ok(Response::Err(e)) => Err(e),
+            Ok(_) => Err("unexpected daemon response".into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn close(&mut self, id: u32) -> Result<(), String> {
+        match self.call(Request::Close { id }) {
             Ok(Response::Ok) => Ok(()),
             Ok(Response::Err(e)) => Err(e),
             Ok(_) => Ok(()),
@@ -342,55 +424,50 @@ impl DaemonClient {
         }
     }
 
-    pub fn close(&mut self, path: &Path) -> Result<(), String> {
-        match self.call(Request::Close {
+    pub fn close_project(&mut self, path: &Path) {
+        let _ = self.call(Request::CloseProject {
             path: path.to_path_buf(),
-        }) {
-            Ok(Response::Ok) => Ok(()),
-            Ok(Response::Err(e)) => Err(e),
-            Ok(_) => Ok(()),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
-    pub fn rename(&mut self, path: &Path, title: String) -> Result<(), String> {
-        match self.call(Request::Rename {
-            path: path.to_path_buf(),
-            title,
-        }) {
-            Ok(Response::Ok) => Ok(()),
-            Ok(Response::Err(e)) => Err(e),
-            Ok(_) => Ok(()),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
-    pub fn input(&mut self, path: &Path, bytes: Vec<u8>) {
-        let _ = self.call(Request::Input {
-            path: path.to_path_buf(),
-            bytes,
         });
     }
 
-    pub fn resize(&mut self, path: &Path, rows: u16, cols: u16) {
-        let _ = self.call(Request::Resize {
-            path: path.to_path_buf(),
-            rows,
-            cols,
-        });
+    pub fn rename(&mut self, id: u32, title: String) -> Result<(), String> {
+        match self.call(Request::Rename { id, title }) {
+            Ok(Response::Ok) => Ok(()),
+            Ok(Response::Err(e)) => Err(e),
+            Ok(_) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
-    pub fn scroll(&mut self, path: &Path, delta: isize) {
+    pub fn input(&mut self, id: u32, bytes: Vec<u8>) {
+        let _ = self.call(Request::Input { id, bytes });
+    }
+
+    pub fn resize(&mut self, id: u32, rows: u16, cols: u16) {
+        let _ = self.call(Request::Resize { id, rows, cols });
+    }
+
+    pub fn scroll(&mut self, id: u32, delta: isize, col: u16, row: u16) {
         let _ = self.call(Request::Scroll {
-            path: path.to_path_buf(),
+            id,
             delta,
+            col,
+            row,
         });
     }
 
-    pub fn ack(&mut self, path: &Path) {
-        let _ = self.call(Request::Ack {
-            path: path.to_path_buf(),
+    pub fn mouse(&mut self, id: u32, code: u8, col: u16, row: u16, pressed: bool) {
+        let _ = self.call(Request::Mouse {
+            id,
+            code,
+            col,
+            row,
+            pressed,
         });
+    }
+
+    pub fn ack(&mut self, id: u32) {
+        let _ = self.call(Request::Ack { id });
     }
 
     pub fn list(&mut self) -> Vec<SessionSummary> {
@@ -400,10 +477,8 @@ impl DaemonClient {
         }
     }
 
-    pub fn snapshot(&mut self, path: &Path) -> Option<TermFrame> {
-        match self.call(Request::Snapshot {
-            path: path.to_path_buf(),
-        }) {
+    pub fn snapshot(&mut self, id: u32) -> Option<TermFrame> {
+        match self.call(Request::Snapshot { id }) {
             Ok(Response::Frame(frame)) => frame,
             _ => None,
         }

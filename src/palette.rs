@@ -3,11 +3,15 @@ pub enum CommandId {
     OpenTerminal,
     CloseTerminal,
     RenameTerminal,
+    NewWorktree,
     AddProject,
     RenameProject,
     RemoveProject,
     MoveProjectUp,
     MoveProjectDown,
+    GitDiff,
+    GitOpenPr,
+    GitCopyPrLink,
     ToggleSidebar,
     GrowSidebar,
     ShrinkSidebar,
@@ -40,8 +44,8 @@ pub struct CommandGroup {
 const TERMINAL_COMMANDS: &[SubCommand] = &[
     SubCommand {
         id: CommandId::OpenTerminal,
-        label: "Open",
-        shortcut: "Enter",
+        label: "New terminal",
+        shortcut: "n",
     },
     SubCommand {
         id: CommandId::RenameTerminal,
@@ -51,6 +55,30 @@ const TERMINAL_COMMANDS: &[SubCommand] = &[
     SubCommand {
         id: CommandId::CloseTerminal,
         label: "Close",
+        shortcut: "x",
+    },
+];
+
+const WORKTREE_COMMANDS: &[SubCommand] = &[SubCommand {
+    id: CommandId::NewWorktree,
+    label: "New worktree...",
+    shortcut: "",
+}];
+
+const GIT_COMMANDS: &[SubCommand] = &[
+    SubCommand {
+        id: CommandId::GitDiff,
+        label: "Diff panel",
+        shortcut: "D",
+    },
+    SubCommand {
+        id: CommandId::GitOpenPr,
+        label: "Open PR",
+        shortcut: "",
+    },
+    SubCommand {
+        id: CommandId::GitCopyPrLink,
+        label: "Yank PR link",
         shortcut: "",
     },
 ];
@@ -125,8 +153,16 @@ pub const GROUPS: &[CommandGroup] = &[
         kind: GroupKind::SubMenu(TERMINAL_COMMANDS),
     },
     CommandGroup {
+        name: "Worktree",
+        kind: GroupKind::SubMenu(WORKTREE_COMMANDS),
+    },
+    CommandGroup {
         name: "Project",
         kind: GroupKind::SubMenu(PROJECT_COMMANDS),
+    },
+    CommandGroup {
+        name: "Git",
+        kind: GroupKind::SubMenu(GIT_COMMANDS),
     },
     CommandGroup {
         name: "Layout",
@@ -163,6 +199,7 @@ pub enum PromptKind {
     AddProject,
     RenameProject,
     RenameTerminal,
+    NewWorktree,
 }
 
 pub enum PaletteMode {

@@ -1,6 +1,7 @@
 mod ai_stats;
 mod app;
 mod daemon;
+mod git;
 mod metrics;
 mod palette;
 mod store;
@@ -118,6 +119,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
 
                 if app.palette.is_some() {
                     handle_palette_key(app, key);
+                } else if app.diff_view.is_some() {
+                    handle_diff_key(app, key);
                 } else if app.show_keys {
                     if matches!(key.code, KeyCode::Esc | KeyCode::Char('?' | 'q')) {
                         app.show_keys = false;
@@ -133,6 +136,12 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                     let open_link = mouse.modifiers.contains(KeyModifiers::SUPER)
                         || mouse.modifiers.contains(KeyModifiers::CONTROL);
                     app.handle_click(mouse.column, mouse.row, open_link);
+                }
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    app.handle_mouse_drag(mouse.column, mouse.row);
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    app.handle_mouse_up(mouse.column, mouse.row);
                 }
                 MouseEventKind::ScrollUp => {
                     app.handle_scroll(mouse.column, mouse.row, true);
@@ -174,10 +183,10 @@ fn handle_terminal_key(app: &mut App, key: KeyEvent) {
             app.shrink_sidebar();
         }
         (KeyCode::PageUp, m) if m.contains(KeyModifiers::SHIFT) => {
-            app.scroll_terminal(10);
+            app.scroll_terminal(10, 0, 0);
         }
         (KeyCode::PageDown, m) if m.contains(KeyModifiers::SHIFT) => {
-            app.scroll_terminal(-10);
+            app.scroll_terminal(-10, 0, 0);
         }
         _ => {
             app.send_key_to_terminal(key);
@@ -203,7 +212,10 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Char('q'), _) => app.should_quit = true,
         (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => app.should_quit = true,
         (KeyCode::Enter, _) => app.open_or_focus_terminal(),
+        (KeyCode::Char('n'), _) => app.new_terminal_in_selected_project(),
         (KeyCode::Char('x'), _) => app.close_selected_terminal(),
+        (KeyCode::Char('D'), _) => app.open_diff(),
+        (KeyCode::Char('d'), m) if m.contains(KeyModifiers::SHIFT) => app.open_diff(),
         (KeyCode::Char('d'), _) => app.remove_selected_project(),
         (KeyCode::Char(' '), _) => app.toggle_collapse_selected(),
         (KeyCode::Char('l'), m) if m.contains(KeyModifiers::CONTROL) => {
@@ -227,6 +239,38 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Up, m) if m.contains(KeyModifiers::SHIFT) => app.move_up(),
         (KeyCode::Down, _) | (KeyCode::Char('j'), _) => app.select_next(),
         (KeyCode::Up, _) | (KeyCode::Char('k'), _) => app.select_prev(),
+        _ => {}
+    }
+}
+
+fn handle_diff_key(app: &mut App, key: KeyEvent) {
+    let Some(diff) = &mut app.diff_view else {
+        return;
+    };
+    let max = diff.max_scroll();
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q' | 'D') => app.diff_view = None,
+        KeyCode::Tab => diff.focus_files = !diff.focus_files,
+        KeyCode::Char('h') | KeyCode::Left => diff.focus_files = true,
+        KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => diff.focus_files = false,
+        KeyCode::Down | KeyCode::Char('j') => {
+            if diff.focus_files {
+                diff.next_file();
+            } else {
+                diff.scroll = (diff.scroll + 1).min(max);
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            if diff.focus_files {
+                diff.prev_file();
+            } else {
+                diff.scroll = diff.scroll.saturating_sub(1);
+            }
+        }
+        KeyCode::PageDown => diff.scroll = (diff.scroll + 15).min(max),
+        KeyCode::PageUp => diff.scroll = diff.scroll.saturating_sub(15),
+        KeyCode::Char('g') => diff.scroll = 0,
+        KeyCode::Char('G') => diff.scroll = max,
         _ => {}
     }
 }
