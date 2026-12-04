@@ -325,6 +325,20 @@ fn handle_copy_mode_key(app: &mut App, key: KeyEvent) {
                 cm.toggle_visual_char();
             }
         }
+        KeyCode::Char('o') => {
+            let term_id = cm.term_id;
+            let url = cm.url_under_cursor();
+            let col = cm.col as u16;
+            let row = cm.row as u16;
+            app.copy_mode = None;
+            if let Some(url) = url {
+                app.open_url(&url);
+            } else {
+                app.daemon.mouse(term_id, 0, col, row, true);
+                app.daemon.mouse(term_id, 0, col, row, false);
+                app.notify_info(format!("clicked ({col}, {row})"));
+            }
+        }
         KeyCode::Char('y') | KeyCode::Enter => {
             let res = cm.yank();
             app.copy_mode = None;

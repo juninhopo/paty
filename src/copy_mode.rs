@@ -217,6 +217,30 @@ impl CopyMode {
         Ok(text.chars().count())
     }
 
+    pub fn url_under_cursor(&self) -> Option<String> {
+        let chars = self.lines.get(self.row)?;
+        if self.col >= chars.len() || chars[self.col].is_whitespace() {
+            return None;
+        }
+        let mut start = self.col;
+        while start > 0 && !chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        let mut end = self.col;
+        while end + 1 < chars.len() && !chars[end + 1].is_whitespace() {
+            end += 1;
+        }
+        let token: String = chars[start..=end].iter().collect();
+        let trimmed = token.trim_matches(|c: char| {
+            matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | '.' | ';')
+        });
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
+    }
+
     fn selected_text(&self) -> String {
         match self.visual {
             VisualMode::None => self.lines[self.row]

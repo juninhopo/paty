@@ -14,6 +14,9 @@ pub enum CommandId {
     GitDiff,
     GitOpenPr,
     GitCopyPrLink,
+    ShipCreatePr,
+    ShipFixChecks,
+    ShipMergePr,
     OpenIssues,
     NewPersonalIssue,
     ConfigureIssuesRepo,
@@ -83,6 +86,24 @@ const WORKTREE_COMMANDS: &[SubCommand] = &[SubCommand {
     label: "New worktree...",
     shortcut: "",
 }];
+
+const SHIP_COMMANDS: &[SubCommand] = &[
+    SubCommand {
+        id: CommandId::ShipCreatePr,
+        label: "PR (agent)",
+        shortcut: "",
+    },
+    SubCommand {
+        id: CommandId::ShipFixChecks,
+        label: "Fix failing checks",
+        shortcut: "",
+    },
+    SubCommand {
+        id: CommandId::ShipMergePr,
+        label: "Merge PR (squash)",
+        shortcut: "",
+    },
+];
 
 const ISSUE_COMMANDS: &[SubCommand] = &[
     SubCommand {
@@ -253,6 +274,10 @@ pub const GROUPS: &[CommandGroup] = &[
     CommandGroup {
         name: "Project",
         kind: GroupKind::SubMenu(PROJECT_COMMANDS),
+    },
+    CommandGroup {
+        name: "Ship",
+        kind: GroupKind::SubMenu(SHIP_COMMANDS),
     },
     CommandGroup {
         name: "Ask",

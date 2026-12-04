@@ -202,6 +202,52 @@ pub fn copy_pr_url(dir: &Path) -> Result<String, String> {
     Ok(url)
 }
 
+pub fn merge_pr_squash(dir: &Path) -> Result<String, String> {
+    if !dir.join(".git").exists() {
+        return Err("not a git repository".into());
+    }
+    let out = Command::new("gh")
+        .args(["pr", "merge", "--squash", "--delete-branch"])
+        .current_dir(dir)
+        .output()
+        .map_err(|e| format!("gh failed: {e}"))?;
+    if out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok(if msg.is_empty() {
+            "PR merged (squash)".into()
+        } else {
+            msg
+        })
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            "gh pr merge failed".into()
+        } else {
+            err
+        })
+    }
+}
+
+pub fn pr_checks_summary(dir: &Path) -> Result<String, String> {
+    if !dir.join(".git").exists() {
+        return Err("not a git repository".into());
+    }
+    let out = Command::new("gh")
+        .args(["pr", "checks"])
+        .current_dir(dir)
+        .output()
+        .map_err(|e| format!("gh failed: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !stdout.is_empty() {
+        Ok(stdout)
+    } else if !stderr.is_empty() {
+        Err(stderr)
+    } else {
+        Err("no checks found for this branch".into())
+    }
+}
+
 pub fn create_worktree(dir: &Path, name: &str) -> Result<PathBuf, String> {
     if !dir.join(".git").exists() {
         return Err("not a git repository".into());

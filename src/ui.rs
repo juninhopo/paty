@@ -453,7 +453,7 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
         if is_copying {
             block = block.title_top(
                 Line::from(Span::styled(
-                    " VIM COPY (hjkl · w/b · v/V select · y yank · Esc) ",
+                    " VIM COPY (hjkl · w/E · v/V · y yank · o open/click · Esc) ",
                     Style::new().fg(WARN_COLOR).add_modifier(Modifier::BOLD),
                 ))
                 .right_aligned(),

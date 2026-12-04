@@ -47,7 +47,10 @@ out of the box.
   `aider`) and launch it in a terminal.
 - **Vim Copy Mode:** press `Ctrl+G` or `Alt+V` inside any terminal to navigate
   the screen with Vim motions (`hjkl`, `w/W`, `e/E`, `b/B`, `0/^/$`, `g/G`),
-  select with `v`/`V`, and yank straight to the clipboard with `y`.
+  select with `v`/`V`, yank to the clipboard with `y`, or press `o` to open the
+  URL / click under the cursor.
+- **Ship workflows:** `Ship → PR (agent)`, `Fix failing checks`, and
+  `Merge PR (squash)` right from the command palette.
 - **Event log:** press `L` to inspect, yank, or clear internal events and
   notices (`~/.config/paty/paty.log`).
 - **Mouse & scrollback:** click projects/panes, forward mouse clicks and wheel

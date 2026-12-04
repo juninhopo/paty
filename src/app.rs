@@ -764,6 +764,21 @@ impl App {
         });
     }
 
+    pub fn launch_agent_with_prompt(&mut self, prompt: &str, label: &str) {
+        let cmd = skills::load_default_agent();
+        self.selected_home = false;
+        self.new_terminal_in_selected_project();
+        if let Some(id) = self.active_terminal_id() {
+            let escaped = prompt.replace('\'', "'\\''");
+            let line = match cmd.as_str() {
+                "opencode" => format!("opencode --prompt '{escaped}'\r"),
+                _ => format!("{cmd} '{escaped}'\r"),
+            };
+            self.daemon.input(id, line.into_bytes());
+            self.notify_info(format!("ship: {label} ({cmd})"));
+        }
+    }
+
     pub fn launch_default_agent(&mut self) {
         let cmd = skills::load_default_agent();
         self.selected_home = false;
@@ -1040,8 +1055,37 @@ impl App {
                 self.palette = None;
                 if let Some(p) = self.selected_project() {
                     match git::copy_pr_url(&p.path) {
-                        Ok(url) => self.toast = Some(Toast::info(format!("copied {url}"))),
-                        Err(err) => self.toast = Some(Toast::warn(err)),
+                        Ok(url) => self.notify_info(format!("copied {url}")),
+                        Err(err) => self.notify_warn(err),
+                    }
+                }
+            }
+            CommandId::ShipCreatePr => {
+                self.palette = None;
+                self.launch_agent_with_prompt(
+                    "Review git status and git diff, commit the changes cleanly with an English commit message (no AI attribution), push the branch, and open a GitHub pull request using gh pr create.",
+                    "create PR",
+                );
+            }
+            CommandId::ShipFixChecks => {
+                self.palette = None;
+                let checks = self
+                    .selected_project()
+                    .and_then(|p| git::pr_checks_summary(&p.path).ok())
+                    .unwrap_or_default();
+                let prompt = if checks.is_empty() {
+                    "Inspect failing CI checks on the current pull request using gh pr checks, diagnose the root cause, fix them, run tests, and push the fix.".to_string()
+                } else {
+                    format!("Fix the failing CI checks on this PR. Current gh pr checks output:\n{checks}\nDiagnose, fix, verify locally, and push.")
+                };
+                self.launch_agent_with_prompt(&prompt, "fix failing checks");
+            }
+            CommandId::ShipMergePr => {
+                self.palette = None;
+                if let Some(p) = self.selected_project() {
+                    match git::merge_pr_squash(&p.path) {
+                        Ok(msg) => self.notify_info(msg),
+                        Err(err) => self.notify_warn(err),
                     }
                 }
             }
