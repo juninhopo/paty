@@ -22,8 +22,8 @@ use crate::toast::Toast;
 use crate::voice::{DictateTarget, Dictation};
 
 const SIDEBAR_MIN: u16 = 22;
-const SIDEBAR_MAX: u16 = 52;
-const SIDEBAR_DEFAULT: u16 = 30;
+const SIDEBAR_MAX: u16 = 64;
+const SIDEBAR_DEFAULT: u16 = 34;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -131,6 +131,7 @@ pub struct App {
     pub git: GitCache,
     pub daemon: DaemonClient,
     pub sessions: Vec<SessionSummary>,
+    pub term_order: std::collections::HashMap<PathBuf, Vec<u32>>,
     pub frames: std::collections::HashMap<u32, TermFrame>,
     pub split_panes: bool,
     pub sidebar_visible: bool,
@@ -146,6 +147,7 @@ pub struct App {
     pub issue_modal: Option<IssueModal>,
     pub agent_modal: Option<AgentModal>,
     pub ask_box: Option<AskBox>,
+    pub ask_rendered: Vec<Vec<char>>,
     pub dictation: Option<Dictation>,
     pub copy_mode: Option<CopyMode>,
     pub log: EventLog,
@@ -170,10 +172,13 @@ impl App {
             git: GitCache::new(),
             daemon,
             sessions: Vec::new(),
+            term_order: std::collections::HashMap::new(),
             frames: std::collections::HashMap::new(),
             split_panes: false,
             sidebar_visible: true,
-            sidebar_width: SIDEBAR_DEFAULT,
+            sidebar_width: store::load_sidebar_width()
+                .map(|w| w.clamp(SIDEBAR_MIN, SIDEBAR_MAX))
+                .unwrap_or(SIDEBAR_DEFAULT),
             sidebar_scroll: 0,
             focus: Focus::Sidebar,
             collapsed: HashSet::new(),
@@ -185,6 +190,7 @@ impl App {
             issue_modal: None,
             agent_modal: None,
             ask_box: None,
+            ask_rendered: Vec::new(),
             dictation: None,
             copy_mode: None,
             log: EventLog::new(),
@@ -297,7 +303,17 @@ impl App {
     }
 
     pub fn sessions_for_project(&self, path: &Path) -> Vec<&SessionSummary> {
-        self.sessions.iter().filter(|s| s.path == path).collect()
+        let mut list: Vec<&SessionSummary> =
+            self.sessions.iter().filter(|s| s.path == path).collect();
+        if let Some(order) = self.term_order.get(path) {
+            list.sort_by_key(|s| {
+                order
+                    .iter()
+                    .position(|&id| id == s.id)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        list
     }
 
     pub fn sidebar_rows(&self) -> Vec<SidebarRow> {
@@ -306,7 +322,7 @@ impl App {
             rows.push(SidebarRow::ProjectHome(idx));
             rows.push(SidebarRow::Project(idx));
             if !self.collapsed.contains(&project.path) {
-                for s in self.sessions.iter().filter(|s| s.path == project.path) {
+                for s in self.sessions_for_project(&project.path) {
                     rows.push(SidebarRow::Terminal {
                         project_idx: idx,
                         term_id: s.id,
@@ -477,9 +493,51 @@ impl App {
         }
     }
 
-    pub fn scroll_terminal(&mut self, delta: isize, col: u16, row: u16) {
+    pub fn scroll_terminal_center(&mut self, delta: isize) {
         if let Some(id) = self.active_terminal_id() {
-            self.daemon.scroll(id, delta, col, row);
+            let (rows, cols) = self
+                .pane_sizes
+                .get(&id)
+                .copied()
+                .unwrap_or(self.default_pane_size);
+            let step = if delta > 0 { 3 } else { -3 };
+            let ticks = (delta.unsigned_abs() / 3).clamp(1, 10);
+            for _ in 0..ticks {
+                self.daemon.scroll(id, step, cols / 2, rows / 2);
+            }
+        }
+    }
+
+    pub fn scroll_copy_mode(&mut self, delta: isize) {
+        let Some(cm_term_id) = self.copy_mode.as_ref().map(|cm| cm.term_id) else {
+            return;
+        };
+        let Some(id) = cm_term_id else {
+            if let Some(ask) = &mut self.ask_box {
+                if delta > 0 {
+                    ask.scroll_up(delta as u16);
+                } else {
+                    ask.scroll_down(delta.unsigned_abs() as u16);
+                }
+            }
+            return;
+        };
+        let (rows, cols) = self
+            .pane_sizes
+            .get(&id)
+            .copied()
+            .unwrap_or(self.default_pane_size);
+        let step = if delta > 0 { 3 } else { -3 };
+        let ticks = (delta.unsigned_abs() / 3).clamp(1, 10);
+        for _ in 0..ticks {
+            self.daemon.scroll(id, step, cols / 2, rows / 2);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        if let Some(frame) = self.daemon.snapshot(id) {
+            if let Some(cm) = &mut self.copy_mode {
+                cm.refresh_from_frame(&frame);
+            }
+            self.frames.insert(id, frame);
         }
     }
 
@@ -584,6 +642,22 @@ impl App {
     }
 
     pub fn move_down(&mut self) {
+        if let Some(term_id) = self.selected_term_id
+            && let Some(path) = self.selected_project().map(|p| p.path.clone())
+        {
+            let mut ids: Vec<u32> = self
+                .sessions_for_project(&path)
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+            if let Some(pos) = ids.iter().position(|&id| id == term_id)
+                && pos + 1 < ids.len()
+            {
+                ids.swap(pos, pos + 1);
+                self.term_order.insert(path, ids);
+            }
+            return;
+        }
         if self.selected + 1 < self.projects.len() {
             self.projects.swap(self.selected, self.selected + 1);
             self.selected += 1;
@@ -592,6 +666,22 @@ impl App {
     }
 
     pub fn move_up(&mut self) {
+        if let Some(term_id) = self.selected_term_id
+            && let Some(path) = self.selected_project().map(|p| p.path.clone())
+        {
+            let mut ids: Vec<u32> = self
+                .sessions_for_project(&path)
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+            if let Some(pos) = ids.iter().position(|&id| id == term_id)
+                && pos > 0
+            {
+                ids.swap(pos, pos - 1);
+                self.term_order.insert(path, ids);
+            }
+            return;
+        }
         if self.selected > 0 && self.selected < self.projects.len() {
             self.projects.swap(self.selected, self.selected - 1);
             self.selected -= 1;
@@ -601,10 +691,12 @@ impl App {
 
     pub fn grow_sidebar(&mut self) {
         self.sidebar_width = (self.sidebar_width + 2).min(SIDEBAR_MAX);
+        store::save_sidebar_width(self.sidebar_width);
     }
 
     pub fn shrink_sidebar(&mut self) {
         self.sidebar_width = self.sidebar_width.saturating_sub(2).max(SIDEBAR_MIN);
+        store::save_sidebar_width(self.sidebar_width);
     }
 
     pub fn open_diff(&mut self) {
@@ -725,6 +817,29 @@ impl App {
             }
         }
         self.notify_info("dictation inserted");
+    }
+
+    pub fn enter_ask_copy_mode(&mut self) {
+        if self.ask_rendered.is_empty() {
+            self.notify_warn("nothing to copy in Ask");
+            return;
+        }
+        self.copy_mode = Some(CopyMode::from_lines(self.ask_rendered.clone()));
+    }
+
+    pub fn yank_last_ask_reply(&mut self) {
+        let last = self
+            .ask_box
+            .as_ref()
+            .and_then(|a| a.turns.iter().rev().find(|t| t.role == "assistant"))
+            .map(|t| t.text.clone());
+        match last {
+            Some(text) => match CopyMode::copy_text(&text) {
+                Ok(n) => self.notify_info(format!("yanked last reply ({n} chars)")),
+                Err(e) => self.notify_warn(e),
+            },
+            None => self.notify_warn("no assistant reply to copy"),
+        }
     }
 
     pub fn enter_copy_mode(&mut self) {
@@ -951,9 +1066,9 @@ impl App {
             && let Some(ask) = &mut self.ask_box
         {
             if up {
-                ask.scroll = ask.scroll.saturating_sub(2);
+                ask.scroll_up(2);
             } else {
-                ask.scroll = ask.scroll.saturating_add(2);
+                ask.scroll_down(2);
             }
             return;
         }
@@ -1227,13 +1342,14 @@ impl App {
         };
         let PaletteMode::Prompt {
             kind,
-            value,
+            input,
             selected,
             ..
         } = palette.mode
         else {
             return;
         };
+        let value = input.text();
 
         match kind {
             PromptKind::AddProject => {

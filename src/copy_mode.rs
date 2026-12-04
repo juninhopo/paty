@@ -20,7 +20,7 @@ pub enum VisualMode {
 }
 
 pub struct CopyMode {
-    pub term_id: u32,
+    pub term_id: Option<u32>,
     pub lines: Vec<Vec<char>>,
     pub row: usize,
     pub col: usize,
@@ -51,13 +51,59 @@ impl CopyMode {
         let col = col.min(lines[row].len().saturating_sub(1));
 
         Self {
-            term_id,
+            term_id: Some(term_id),
             lines,
             row,
             col,
             visual: VisualMode::None,
             anchor: (row, col),
         }
+    }
+
+    pub fn from_lines(mut lines: Vec<Vec<char>>) -> Self {
+        if lines.is_empty() {
+            lines.push(vec![' ']);
+        }
+        let row = lines.len() / 2;
+        Self {
+            term_id: None,
+            lines,
+            row,
+            col: 0,
+            visual: VisualMode::None,
+            anchor: (row, 0),
+        }
+    }
+
+    pub fn copy_text(text: &str) -> Result<usize, String> {
+        copy_to_clipboard(text)?;
+        Ok(text.chars().count())
+    }
+
+    pub fn refresh_from_frame(&mut self, frame: &TermFrame) {
+        let mut lines: Vec<Vec<char>> = frame
+            .rows
+            .iter()
+            .map(|runs| {
+                runs.iter()
+                    .flat_map(|r| r.text.chars())
+                    .collect::<Vec<char>>()
+            })
+            .collect();
+        if lines.is_empty() {
+            lines.push(vec![' ']);
+        }
+        self.lines = lines;
+        self.row = self.row.min(self.lines.len().saturating_sub(1));
+        self.clamp_col();
+    }
+
+    pub fn at_top(&self) -> bool {
+        self.row == 0
+    }
+
+    pub fn at_bottom(&self) -> bool {
+        self.row + 1 >= self.lines.len()
     }
 
     pub fn move_left(&mut self) {
@@ -231,9 +277,14 @@ impl CopyMode {
             end += 1;
         }
         let token: String = chars[start..=end].iter().collect();
-        let trimmed = token.trim_matches(|c: char| {
-            matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | '.' | ';')
-        });
+        let trimmed = token
+            .trim_start_matches(|c: char| matches!(c, '(' | '[' | '<' | '"' | '\'' | '`'))
+            .trim_end_matches(|c: char| {
+                matches!(
+                    c,
+                    ')' | ']' | '>' | '"' | '\'' | '`' | ',' | '.' | ';' | ':' | '!'
+                )
+            });
         if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
             Some(trimmed.to_string())
         } else {

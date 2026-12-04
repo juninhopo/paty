@@ -4,6 +4,7 @@ mod ask;
 mod copy_mode;
 mod daemon;
 mod git;
+mod input;
 mod issues;
 mod log;
 mod metrics;
@@ -22,9 +23,9 @@ use std::time::Duration;
 
 use app::{App, Focus};
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEventKind,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::supports_keyboard_enhancement;
@@ -62,6 +63,65 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
 
+    if args.first().map(String::as_str) == Some("list") {
+        let projects = store::load();
+        let sessions = daemon::DaemonClient::connect_or_spawn()
+            .map(|mut c| c.list())
+            .unwrap_or_default();
+        for p in &projects {
+            println!("project: {} ({})", p.name, p.path.display());
+            for s in sessions.iter().filter(|s| s.path == p.path) {
+                let state = if s.needs_attention {
+                    "attention"
+                } else if s.busy {
+                    "busy"
+                } else {
+                    "idle"
+                };
+                println!("  terminal #{}: {} [{}]", s.id, s.title, state);
+            }
+        }
+        return Ok(());
+    }
+
+    if args.first().map(String::as_str) == Some("open") {
+        let rest = &args[1..];
+        let mut dir_arg: Option<String> = None;
+        let mut title_arg: Option<String> = None;
+        let mut cmd_parts: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < rest.len() {
+            if rest[i] == "--" {
+                cmd_parts.extend(rest[i + 1..].iter().cloned());
+                break;
+            } else if rest[i] == "--title" && i + 1 < rest.len() {
+                title_arg = Some(rest[i + 1].clone());
+                i += 2;
+            } else if dir_arg.is_none() {
+                dir_arg = Some(rest[i].clone());
+                i += 1;
+            } else {
+                cmd_parts.push(rest[i].clone());
+                i += 1;
+            }
+        }
+        let target = dir_arg.unwrap_or_else(|| ".".into());
+        let mut projects = store::load();
+        let idx = store::add_folder(&mut projects, &PathBuf::from(&target))?;
+        let project = &projects[idx];
+        let title = title_arg.unwrap_or_else(|| project.name.clone());
+        let mut client = daemon::DaemonClient::connect_or_spawn()?;
+        let id = client
+            .new_terminal(&project.path, title.clone(), 36, 120)
+            .map_err(io::Error::other)?;
+        if !cmd_parts.is_empty() {
+            let line = format!("{}\r", cmd_parts.join(" "));
+            client.input(id, line.into_bytes());
+        }
+        println!("opened terminal #{id} ({title}) in {}", project.path.display());
+        return Ok(());
+    }
+
     if args.first().map(String::as_str) == Some("add") {
         let mut projects = store::load();
         let targets = if args.len() > 1 {
@@ -85,7 +145,7 @@ fn main() -> io::Result<()> {
     }
 
     let mut terminal = ratatui::init();
-    let _ = execute!(io::stdout(), EnableMouseCapture);
+    let _ = execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste);
     let enhanced_keys = supports_keyboard_enhancement().unwrap_or(false);
     if enhanced_keys {
         let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
@@ -98,7 +158,7 @@ fn main() -> io::Result<()> {
     if enhanced_keys {
         let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
     }
-    let _ = execute!(io::stdout(), DisableMouseCapture);
+    let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
     result
 }
@@ -147,6 +207,20 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                     handle_terminal_key(app, key);
                 } else {
                     handle_sidebar_key(app, key);
+                }
+            }
+            Event::Paste(text) => {
+                if app.focus == Focus::Ask
+                    && app.palette.is_none()
+                    && let Some(ask) = &mut app.ask_box
+                {
+                    ask.input.push_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                } else if app.focus == Focus::Terminal
+                    && app.palette.is_none()
+                    && app.copy_mode.is_none()
+                    && let Some(id) = app.active_terminal_id()
+                {
+                    app.daemon.input(id, text.into_bytes());
                 }
             }
             Event::Mouse(mouse) => match mouse.kind {
@@ -200,10 +274,10 @@ fn handle_terminal_key(app: &mut App, key: KeyEvent) {
             app.focus_pane_right();
         }
         (KeyCode::Char('k'), m) if m.contains(KeyModifiers::CONTROL) => {
-            app.scroll_terminal(10, 0, 0);
+            app.scroll_terminal_center(10);
         }
         (KeyCode::Char('j'), m) if m.contains(KeyModifiers::CONTROL) => {
-            app.scroll_terminal(-10, 0, 0);
+            app.scroll_terminal_center(-10);
         }
         (KeyCode::Char('q'), m) if m.contains(KeyModifiers::CONTROL) => {
             app.sidebar_visible = !app.sidebar_visible;
@@ -215,10 +289,10 @@ fn handle_terminal_key(app: &mut App, key: KeyEvent) {
             app.shrink_sidebar();
         }
         (KeyCode::PageUp, m) if m.contains(KeyModifiers::SHIFT) => {
-            app.scroll_terminal(10, 0, 0);
+            app.scroll_terminal_center(10);
         }
         (KeyCode::PageDown, m) if m.contains(KeyModifiers::SHIFT) => {
-            app.scroll_terminal(-10, 0, 0);
+            app.scroll_terminal_center(-10);
         }
         _ => {
             app.send_key_to_terminal(key);
@@ -235,10 +309,10 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Char('q'), m) if m.contains(KeyModifiers::CONTROL) => {
             app.sidebar_visible = !app.sidebar_visible;
         }
-        (KeyCode::Char('=' | '+'), m) if m.contains(KeyModifiers::ALT) => {
+        (KeyCode::Char('=' | '+' | '>'), _) => {
             app.grow_sidebar();
         }
-        (KeyCode::Char('-'), m) if m.contains(KeyModifiers::ALT) => {
+        (KeyCode::Char('-' | '<'), _) => {
             app.shrink_sidebar();
         }
         (KeyCode::Char('q'), _) => app.should_quit = true,
@@ -288,10 +362,53 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
 }
 
 fn handle_copy_mode_key(app: &mut App, key: KeyEvent) {
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+    if ctrl {
+        match key.code {
+            KeyCode::Char('u' | 'k') => {
+                app.scroll_copy_mode(12);
+                return;
+            }
+            KeyCode::Char('d' | 'j') => {
+                app.scroll_copy_mode(-12);
+                return;
+            }
+            KeyCode::Char('b') => {
+                app.scroll_copy_mode(24);
+                return;
+            }
+            KeyCode::Char('f') => {
+                app.scroll_copy_mode(-24);
+                return;
+            }
+            _ => {}
+        }
+    }
+    if key.code == KeyCode::PageUp {
+        app.scroll_copy_mode(10);
+        return;
+    }
+    if key.code == KeyCode::PageDown {
+        app.scroll_copy_mode(-10);
+        return;
+    }
+
+    let at_top = app.copy_mode.as_ref().is_some_and(|cm| cm.at_top());
+    let at_bottom = app.copy_mode.as_ref().is_some_and(|cm| cm.at_bottom());
+    if matches!(key.code, KeyCode::Char('k') | KeyCode::Up) && at_top {
+        app.scroll_copy_mode(3);
+        return;
+    }
+    if matches!(key.code, KeyCode::Char('j') | KeyCode::Down) && at_bottom {
+        app.scroll_copy_mode(-3);
+        return;
+    }
+
     let Some(cm) = &mut app.copy_mode else {
         return;
     };
-    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => {
             app.copy_mode = None;
@@ -333,9 +450,9 @@ fn handle_copy_mode_key(app: &mut App, key: KeyEvent) {
             app.copy_mode = None;
             if let Some(url) = url {
                 app.open_url(&url);
-            } else {
-                app.daemon.mouse(term_id, 0, col, row, true);
-                app.daemon.mouse(term_id, 0, col, row, false);
+            } else if let Some(id) = term_id {
+                app.daemon.mouse(id, 0, col, row, true);
+                app.daemon.mouse(id, 0, col, row, false);
                 app.notify_info(format!("clicked ({col}, {row})"));
             }
         }
@@ -572,6 +689,20 @@ fn handle_ask_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Char('q'), m) if m.contains(KeyModifiers::CONTROL) => {
             app.sidebar_visible = !app.sidebar_visible;
         }
+        (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => {
+            if let Some(ask) = &mut app.ask_box {
+                ask.cancel_pending();
+            }
+        }
+        (KeyCode::Char('g'), m) if m.contains(KeyModifiers::CONTROL) => {
+            app.enter_ask_copy_mode();
+        }
+        (KeyCode::Char('v'), m) if m.contains(KeyModifiers::ALT) => {
+            app.enter_ask_copy_mode();
+        }
+        (KeyCode::Char('y'), m) if m.contains(KeyModifiers::CONTROL) => {
+            app.yank_last_ask_reply();
+        }
         (KeyCode::Char('l'), m) if m.contains(KeyModifiers::CONTROL) => {
             if let Some(ask) = &mut app.ask_box {
                 ask.clear_history();
@@ -582,25 +713,56 @@ fn handle_ask_key(app: &mut App, key: KeyEvent) {
         }
         (KeyCode::Up, _) => {
             if let Some(ask) = &mut app.ask_box {
-                ask.scroll = ask.scroll.saturating_sub(2);
+                ask.scroll_up(2);
             }
         }
         (KeyCode::Char('p' | 'k'), m) if m.contains(KeyModifiers::CONTROL) => {
             if let Some(ask) = &mut app.ask_box {
-                ask.scroll = ask.scroll.saturating_sub(2);
+                ask.scroll_up(2);
             }
         }
         (KeyCode::Down, _) => {
             if let Some(ask) = &mut app.ask_box {
-                ask.scroll = ask.scroll.saturating_add(2);
+                ask.scroll_down(2);
             }
         }
         (KeyCode::Char('n' | 'j'), m) if m.contains(KeyModifiers::CONTROL) => {
             if let Some(ask) = &mut app.ask_box {
-                ask.scroll = ask.scroll.saturating_add(2);
+                ask.scroll_down(2);
+            }
+        }
+        (KeyCode::Enter, m)
+            if m.contains(KeyModifiers::SHIFT)
+                || m.contains(KeyModifiers::ALT)
+                || m.contains(KeyModifiers::CONTROL) =>
+        {
+            if let Some(ask) = &mut app.ask_box {
+                ask.input.push('\n');
             }
         }
         (KeyCode::Enter, _) => app.submit_ask(),
+        (KeyCode::Backspace, m) if m.contains(KeyModifiers::SUPER) => {
+            if let Some(ask) = &mut app.ask_box {
+                if let Some(pos) = ask.input.rfind('\n') {
+                    ask.input.truncate(pos + 1);
+                } else {
+                    ask.input.clear();
+                }
+            }
+        }
+        (KeyCode::Backspace, m) if m.contains(KeyModifiers::ALT) => {
+            if let Some(ask) = &mut app.ask_box {
+                while ask.input.ends_with(' ') {
+                    ask.input.pop();
+                }
+                while let Some(c) = ask.input.chars().last() {
+                    if c == ' ' || c == '\n' {
+                        break;
+                    }
+                    ask.input.pop();
+                }
+            }
+        }
         (KeyCode::Backspace, _) => {
             if let Some(ask) = &mut app.ask_box {
                 ask.input.pop();
@@ -975,109 +1137,113 @@ fn handle_palette_key(app: &mut App, key: KeyEvent) {
 
     if mode_tag == 2 {
         match key.code {
-            KeyCode::Esc => {
-                if let Some(palette) = &mut app.palette {
-                    palette.back_to_groups();
-                }
-            }
-            KeyCode::Enter => app.submit_prompt(),
             KeyCode::Down => {
                 if let Some(palette) = &mut app.palette
                     && let PaletteMode::Prompt {
                         kind: palette::PromptKind::AddProject,
-                        value,
+                        input,
                         selected,
                         ..
                     } = &mut palette.mode
                 {
-                    let len = store::complete_folders(value).len();
+                    let len = store::complete_folders(&input.text()).len();
                     if len > 0 {
                         *selected = (*selected + 1) % len;
                     }
+                    return;
                 }
             }
             KeyCode::Char('n' | 'j') if ctrl => {
                 if let Some(palette) = &mut app.palette
                     && let PaletteMode::Prompt {
                         kind: palette::PromptKind::AddProject,
-                        value,
+                        input,
                         selected,
                         ..
                     } = &mut palette.mode
                 {
-                    let len = store::complete_folders(value).len();
+                    let len = store::complete_folders(&input.text()).len();
                     if len > 0 {
                         *selected = (*selected + 1) % len;
                     }
+                    return;
                 }
             }
             KeyCode::Up => {
                 if let Some(palette) = &mut app.palette
                     && let PaletteMode::Prompt {
                         kind: palette::PromptKind::AddProject,
-                        value,
+                        input,
                         selected,
                         ..
                     } = &mut palette.mode
                 {
-                    let len = store::complete_folders(value).len();
+                    let len = store::complete_folders(&input.text()).len();
                     if len > 0 {
                         *selected = (*selected + len - 1) % len;
                     }
+                    return;
                 }
             }
             KeyCode::Char('p' | 'k') if ctrl => {
                 if let Some(palette) = &mut app.palette
                     && let PaletteMode::Prompt {
                         kind: palette::PromptKind::AddProject,
-                        value,
+                        input,
                         selected,
                         ..
                     } = &mut palette.mode
                 {
-                    let len = store::complete_folders(value).len();
+                    let len = store::complete_folders(&input.text()).len();
                     if len > 0 {
                         *selected = (*selected + len - 1) % len;
                     }
+                    return;
                 }
             }
             KeyCode::Tab => {
                 if let Some(palette) = &mut app.palette
                     && let PaletteMode::Prompt {
                         kind: palette::PromptKind::AddProject,
-                        value,
+                        input,
                         selected,
                         ..
                     } = &mut palette.mode
                 {
-                    let matches = store::complete_folders(value);
+                    let matches = store::complete_folders(&input.text());
                     if let Some(dir) = matches.get(*selected) {
-                        *value = format!("{}/", store::format_with_tilde(dir));
+                        input.set_text(&format!("{}/", store::format_with_tilde(dir)));
                         *selected = 0;
                     }
-                }
-            }
-            KeyCode::Backspace => {
-                if let Some(palette) = &mut app.palette
-                    && let PaletteMode::Prompt {
-                        value, selected, ..
-                    } = &mut palette.mode
-                {
-                    value.pop();
-                    *selected = 0;
-                }
-            }
-            KeyCode::Char(c) if !ctrl => {
-                if let Some(palette) = &mut app.palette
-                    && let PaletteMode::Prompt {
-                        value, selected, ..
-                    } = &mut palette.mode
-                {
-                    value.push(c);
-                    *selected = 0;
+                    return;
                 }
             }
             _ => {}
+        }
+
+        let action = if let Some(palette) = &mut app.palette
+            && let PaletteMode::Prompt {
+                input, selected, ..
+            } = &mut palette.mode
+        {
+            let before = input.text();
+            let act = input.handle_key(key);
+            if input.text() != before {
+                *selected = 0;
+            }
+            act
+        } else {
+            return;
+        };
+
+        match action {
+            input::InputAction::Submit => app.submit_prompt(),
+            input::InputAction::Cancel => {
+                if let Some(palette) = &mut app.palette {
+                    palette.back_to_groups();
+                }
+            }
+            input::InputAction::Continue => {}
         }
         return;
     }

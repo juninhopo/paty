@@ -15,10 +15,12 @@ cargo install --path .
 ## Usage
 
 ```sh
-paty                         # open paty (reattaches to running sessions)
-paty .                       # add the current folder and open paty
-paty add ~/path/to/project   # add one or more folders without opening the TUI
-paty stop                    # stop the background daemon and close all terminals
+paty                                           # open paty (reattaches to running sessions)
+paty .                                         # add the current folder and open paty
+paty add ~/path/to/project                     # add one or more folders without opening the TUI
+paty list                                      # list projects and running terminals
+paty open ~/path/to/dir --title "task" -- cmd  # open a live terminal in paty and run a command
+paty stop                                      # stop the background daemon and close all terminals
 ```
 
 Projects are stored locally on your machine at `~/.config/paty/projects.json`.
@@ -72,7 +74,8 @@ out of the box.
 | --- | --- |
 | `j` / `k` or `↓` / `↑` | Next / previous row |
 | `g` / `G` | First / last row |
-| `J` / `K` or `Shift+↓` / `Shift+↑` | Reorder project in sidebar |
+| `J` / `K` or `Shift+↓` / `Shift+↑` | Reorder project or terminal in sidebar |
+| `=` / `+` / `>` or `-` / `<` | Grow / shrink sidebar (persisted) |
 | `Space`, `h` / `l` | Fold / unfold project |
 | `Enter` | Open or focus terminal / Ask |
 | `n` | New terminal in selected project |
@@ -86,7 +89,11 @@ out of the box.
 | `v` / `Ctrl+V` | Dictate (speech to text) into terminal / Ask |
 | `S` | Search local agent skills |
 | `L` | Open internal event log |
-| `Ctrl+G` / `Alt+V` (in terminal) | Enter Vim Copy Mode (`hjkl`, `w/e/b/E`, `v/V`, `y`) |
+| `Ctrl+G` / `Alt+V` (in terminal or Ask) | Enter Vim Copy Mode (`hjkl`, `w/e/b/E`, `Ctrl+U/D/B/F`, `v/V`, `y`, `o`) |
+| `Ctrl+Y` (in Ask) | Yank last assistant reply to clipboard |
+| `Ctrl+C` (in Ask) | Cancel in-flight assistant request |
+| `Shift+Enter` / `Alt+Enter` (in Ask) | Insert newline (bracketed paste supported) |
+| `Cmd+Backspace` / `Alt+Backspace` | Clear line / delete previous word |
 | `Ctrl+A` / `Ctrl+H` / `Ctrl+L` | Swap focus (sidebar ↔ panes) |
 | `Ctrl+K` / `Ctrl+J` (in terminal) | Scroll terminal history up / down (10 lines) |
 | `Ctrl+N` / `Ctrl+P` (in modals) | Navigate / scroll lists without leaving home row |

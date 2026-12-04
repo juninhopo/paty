@@ -247,7 +247,10 @@ impl TerminalSession {
                 let x = col.saturating_add(1);
                 let y = row.saturating_add(1);
                 let seq = format!("\x1b[<{button};{x};{y}M");
-                let _ = self.writer.write_all(seq.as_bytes());
+                let ticks = (delta.unsigned_abs() / 3).clamp(1, 12);
+                for _ in 0..ticks {
+                    let _ = self.writer.write_all(seq.as_bytes());
+                }
                 let _ = self.writer.flush();
             }
             Some((_, true)) => {
@@ -424,7 +427,14 @@ pub fn url_at(term: &TermFrame, row: usize, col: usize) -> Option<String> {
     }
 
     let token: String = chars[start..=end].iter().collect();
-    let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | '.' | ';'));
+    let trimmed = token
+        .trim_start_matches(|c: char| matches!(c, '(' | '[' | '<' | '"' | '\'' | '`'))
+        .trim_end_matches(|c: char| {
+            matches!(
+                c,
+                ')' | ']' | '>' | '"' | '\'' | '`' | ',' | '.' | ';' | ':' | '!'
+            )
+        });
     if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
         Some(trimmed.to_string())
     } else {
@@ -448,10 +458,13 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let super_key = key.modifiers.contains(KeyModifiers::SUPER);
 
     let bytes = match key.code {
         KeyCode::Enter if shift || alt => b"\x1b\r".to_vec(),
         KeyCode::Enter => vec![b'\r'],
+        KeyCode::Backspace if super_key => vec![0x15],
+        KeyCode::Backspace if alt => vec![0x1b, 0x7f],
         KeyCode::Backspace => vec![0x7f],
         KeyCode::Tab => vec![b'\t'],
         KeyCode::BackTab => b"\x1b[Z".to_vec(),

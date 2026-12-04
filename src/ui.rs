@@ -428,7 +428,7 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
             })
             .unwrap_or_else(|| fallback_sub.clone());
 
-        let is_copying = app.copy_mode.as_ref().is_some_and(|cm| cm.term_id == id);
+        let is_copying = app.copy_mode.as_ref().is_some_and(|cm| cm.term_id == Some(id));
         let border_color = if is_copying {
             WARN_COLOR
         } else if is_focused {
@@ -489,7 +489,7 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
             term::render_frame(term_frame, frame, inner, show_cursor);
         }
         if let Some(cm) = &app.copy_mode
-            && cm.term_id == id
+            && cm.term_id == Some(id)
         {
             cm.render_overlay(frame, inner);
         }
@@ -559,10 +559,26 @@ fn draw_project_home(frame: &mut Frame, area: Rect, app: &mut App) {
 
     frame.render_widget(Paragraph::new(top_lines), top_area);
 
-    let ask_border = if app.focus == Focus::Ask {
+    let is_ask_copy = app.copy_mode.as_ref().is_some_and(|cm| cm.term_id.is_none());
+    let ask_busy = app.ask_box.as_ref().is_some_and(|a| a.is_busy());
+    let ask_border = if is_ask_copy {
+        WARN_COLOR
+    } else if app.focus == Focus::Ask {
         ACCENT
     } else {
         BORDER_DIM
+    };
+    let ask_right_title = if is_ask_copy {
+        " VIM COPY (hjkl · w/E · v/V · y yank · o open · Esc) ".to_string()
+    } else if ask_busy {
+        format!(" ● thinking... (Ctrl+C cancel) · {proj_path} ")
+    } else {
+        format!(" {proj_path} ")
+    };
+    let ask_right_color = if ask_busy && !is_ask_copy {
+        CYAN
+    } else {
+        WARN_COLOR
     };
     let ask_block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -572,23 +588,34 @@ fn draw_project_home(frame: &mut Frame, area: Rect, app: &mut App) {
             Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
         ))
         .title_top(
-            Line::from(Span::styled(
-                format!(" {proj_path} "),
-                Style::new().fg(WARN_COLOR),
-            ))
-            .right_aligned(),
+            Line::from(Span::styled(ask_right_title, Style::new().fg(ask_right_color)))
+                .right_aligned(),
         );
     let ask_inner = ask_block.inner(ask_area);
     frame.render_widget(ask_block, ask_area);
 
+    let input_w = ask_inner.width.saturating_sub(4).max(1) as usize;
+    let total_input_rows = app
+        .ask_box
+        .as_ref()
+        .map(|ask| {
+            let mut total = 0usize;
+            for line in ask.input.split('\n') {
+                total += (line.chars().count() + 2) / input_w + 1;
+            }
+            total.max(1) as u16
+        })
+        .unwrap_or(1);
+    let input_rows = total_input_rows.clamp(1, 5);
+
     let [history_area, input_line, hint_line] = Layout::vertical([
         Constraint::Fill(1),
-        Constraint::Length(1),
+        Constraint::Length(input_rows),
         Constraint::Length(1),
     ])
     .areas(ask_inner);
 
-    if let Some(ask) = &app.ask_box {
+    if let Some(ask) = &mut app.ask_box {
         let mut lines: Vec<Line> = Vec::new();
         if ask.turns.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -627,20 +654,64 @@ fn draw_project_home(frame: &mut Frame, area: Rect, app: &mut App) {
                 Style::new().fg(CYAN).add_modifier(Modifier::ITALIC),
             )));
         }
-        frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .scroll((ask.scroll, 0)),
-            history_area,
-        );
+        let hist_w = history_area.width.max(1) as usize;
+        let wrapped_total: u16 = lines
+            .iter()
+            .map(|l| l.width().max(1).div_ceil(hist_w))
+            .sum::<usize>() as u16;
+        let max_scroll = wrapped_total.saturating_sub(history_area.height);
+        ask.max_scroll = max_scroll;
+        if ask.follow_bottom {
+            ask.scroll = max_scroll;
+        } else {
+            ask.scroll = ask.scroll.min(max_scroll);
+        }
+        let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+        frame.render_widget(para.scroll((ask.scroll, 0)), history_area);
+
+        // Snapshot rendered Ask history cells so Vim Copy Mode works directly on Ask too.
+        let buf = frame.buffer_mut();
+        let mut rendered = Vec::with_capacity(history_area.height as usize);
+        for r in 0..history_area.height {
+            let mut row_chars = Vec::with_capacity(history_area.width as usize);
+            for c in 0..history_area.width {
+                let sym = buf[(history_area.x + c, history_area.y + r)].symbol();
+                row_chars.push(sym.chars().next().unwrap_or(' '));
+            }
+            rendered.push(row_chars);
+        }
+        app.ask_rendered = rendered;
+
+        if let Some(cm) = &mut app.copy_mode
+            && cm.term_id.is_none()
+        {
+            cm.lines = app.ask_rendered.clone();
+            cm.render_overlay(frame, history_area);
+        }
 
         let cursor = if app.focus == Focus::Ask { "_" } else { "" };
+        let input_lines: Vec<Line> = ask
+            .input
+            .split('\n')
+            .enumerate()
+            .map(|(i, part)| {
+                let prefix = if i == 0 { " > " } else { "   " };
+                let is_last = i + 1 == ask.input.split('\n').count();
+                let mut spans = vec![
+                    Span::styled(prefix, Style::new().fg(TEXT_DIM)),
+                    Span::styled(part, Style::new().fg(Color::White)),
+                ];
+                if is_last && !cursor.is_empty() {
+                    spans.push(Span::styled(cursor, Style::new().fg(ACCENT)));
+                }
+                Line::from(spans)
+            })
+            .collect();
+        let input_scroll = total_input_rows.saturating_sub(input_rows);
         frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(" > ", Style::new().fg(TEXT_DIM)),
-                Span::styled(ask.input.as_str(), Style::new().fg(Color::White)),
-                Span::styled(cursor, Style::new().fg(ACCENT)),
-            ])),
+            Paragraph::new(input_lines)
+                .wrap(Wrap { trim: false })
+                .scroll((input_scroll, 0)),
             input_line,
         );
     }
@@ -652,6 +723,10 @@ fn draw_project_home(frame: &mut Frame, area: Rect, app: &mut App) {
         Span::styled(" Scroll · ", Style::new().fg(TEXT_DIM)),
         Span::styled("<Ctrl+V>", Style::new().fg(ACCENT)),
         Span::styled(" Dictate · ", Style::new().fg(TEXT_DIM)),
+        Span::styled("<Ctrl+G>", Style::new().fg(ACCENT)),
+        Span::styled(" Vim copy · ", Style::new().fg(TEXT_DIM)),
+        Span::styled("<Ctrl+Y>", Style::new().fg(ACCENT)),
+        Span::styled(" Yank · ", Style::new().fg(TEXT_DIM)),
         Span::styled("<Ctrl+L>", Style::new().fg(ACCENT)),
         Span::styled(" Clear · ", Style::new().fg(TEXT_DIM)),
         Span::styled("<ESC>", Style::new().fg(ACCENT)),
@@ -998,9 +1073,10 @@ fn draw_palette(frame: &mut Frame, root: Rect, app: &App, palette: &Palette) {
         PaletteMode::Prompt {
             kind,
             title,
-            value,
+            input,
             selected,
         } => {
+            let value = input.text();
             let prompt_block = Block::bordered()
                 .border_style(Style::new().fg(BORDER_DIM))
                 .title(Span::styled(
@@ -1011,7 +1087,7 @@ fn draw_palette(frame: &mut Frame, root: Rect, app: &App, palette: &Palette) {
             frame.render_widget(prompt_block, list_area);
 
             if *kind == crate::palette::PromptKind::AddProject {
-                let matches = crate::store::complete_folders(value);
+                let matches = crate::store::complete_folders(&value);
                 if matches.is_empty() {
                     frame.render_widget(
                         Paragraph::new(Span::styled(
@@ -1046,35 +1122,33 @@ fn draw_palette(frame: &mut Frame, root: Rect, app: &App, palette: &Palette) {
                     frame.render_widget(Paragraph::new(rows).scroll((scroll, 0)), prompt_inner);
                 }
 
-                draw_palette_input(frame, input_area, &format!(" {title} "), value, "<ENTER> Add");
+                draw_vim_input(frame, input_area, &format!(" {title} "), input, "<ENTER> Add");
 
                 let hints = Line::from(vec![
                     Span::styled(" <↓↑>", Style::new().fg(ACCENT)),
-                    Span::styled(" - Move, ", Style::new().fg(TEXT_DIM)),
+                    Span::styled(" Move · ", Style::new().fg(TEXT_DIM)),
                     Span::styled("<TAB>", Style::new().fg(ACCENT)),
-                    Span::styled(" - Open dir, ", Style::new().fg(TEXT_DIM)),
-                    Span::styled("<ENTER>", Style::new().fg(ACCENT)),
-                    Span::styled(" - Add, ", Style::new().fg(TEXT_DIM)),
+                    Span::styled(" Open dir · ", Style::new().fg(TEXT_DIM)),
                     Span::styled("<ESC>", Style::new().fg(ACCENT)),
-                    Span::styled(" - Back", Style::new().fg(TEXT_DIM)),
+                    Span::styled(" Normal/Back", Style::new().fg(TEXT_DIM)),
                 ]);
                 frame.render_widget(Paragraph::new(hints), footer_area);
             } else {
                 frame.render_widget(
                     Paragraph::new(Span::styled(
-                        " Type below and press Enter to confirm.",
+                        " Vim keys: Esc for Normal (h/l/w/b/e/x/dw/cw/C/S/0/$), i/a for Insert.",
                         Style::new().fg(TEXT_DIM),
                     )),
                     prompt_inner,
                 );
 
-                draw_palette_input(frame, input_area, &format!(" {title} "), value, "<ENTER> Save");
+                draw_vim_input(frame, input_area, &format!(" {title} "), input, "<ENTER> Save");
 
                 let hints = Line::from(vec![
                     Span::styled(" <ENTER>", Style::new().fg(ACCENT)),
-                    Span::styled(" - Confirm, ", Style::new().fg(TEXT_DIM)),
+                    Span::styled(" Confirm · ", Style::new().fg(TEXT_DIM)),
                     Span::styled("<ESC>", Style::new().fg(ACCENT)),
-                    Span::styled(" - Back", Style::new().fg(TEXT_DIM)),
+                    Span::styled(" Normal / Back", Style::new().fg(TEXT_DIM)),
                 ]);
                 frame.render_widget(Paragraph::new(hints), footer_area);
             }
@@ -1799,7 +1873,7 @@ fn draw_keys(frame: &mut Frame, root: Rect) {
         ("L", "Open internal event log"),
         ("Ctrl+A / Ctrl+H/L", "Swap focus (sidebar ↔ terminal)"),
         ("Ctrl+Q", "Toggle sidebar"),
-        ("Alt+= / Alt+-", "Grow / shrink sidebar"),
+        ("= / + / >  or  - / <", "Grow / shrink sidebar (saved)"),
         ("Mouse / Shift+PgUp", "Scroll terminal history"),
         ("Cmd+K / Ctrl+K / m", "Command palette"),
         ("?", "Show this keys list"),
@@ -1818,6 +1892,82 @@ fn draw_keys(frame: &mut Frame, root: Rect) {
         ]));
     }
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_vim_input(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    input: &crate::input::VimInput,
+    enter_hint: &str,
+) {
+    let (badge, badge_color) = if input.is_normal() {
+        (" NOR ", WARN_COLOR)
+    } else {
+        (" INS ", OK_COLOR)
+    };
+    let border_color = if input.is_normal() {
+        WARN_COLOR
+    } else {
+        BORDER_DIM
+    };
+    let block = Block::bordered()
+        .border_style(Style::new().fg(border_color))
+        .title(Span::styled(
+            title,
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+        ))
+        .title_top(
+            Line::from(Span::styled(
+                badge,
+                Style::new().fg(badge_color).add_modifier(Modifier::BOLD),
+            ))
+            .right_aligned(),
+        );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let [left, right] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(14)]).areas(inner);
+
+    let before: String = input.chars[..input.cursor.min(input.chars.len())]
+        .iter()
+        .collect();
+    let mut spans = vec![Span::styled(
+        format!(" {before}"),
+        Style::new().fg(Color::White),
+    )];
+
+    if input.is_normal() {
+        if let Some(&ch) = input.chars.get(input.cursor) {
+            let after: String = input.chars[input.cursor + 1..].iter().collect();
+            spans.push(Span::styled(
+                ch.to_string(),
+                Style::new().bg(WARN_COLOR).fg(TAB_FG),
+            ));
+            spans.push(Span::styled(after, Style::new().fg(Color::White)));
+        } else {
+            spans.push(Span::styled(" ", Style::new().bg(WARN_COLOR).fg(TAB_FG)));
+        }
+    } else {
+        let after: String = input.chars[input.cursor.min(input.chars.len())..]
+            .iter()
+            .collect();
+        spans.push(Span::styled("_", Style::new().fg(ACCENT)));
+        spans.push(Span::styled(after, Style::new().fg(Color::White)));
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), left);
+    frame.render_widget(
+        Paragraph::new(
+            Line::from(Span::styled(
+                format!("{enter_hint} "),
+                Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+            ))
+            .right_aligned(),
+        ),
+        right,
+    );
 }
 
 fn draw_palette_input(frame: &mut Frame, area: Rect, title: &str, value: &str, enter_hint: &str) {

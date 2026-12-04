@@ -19,6 +19,8 @@ pub struct AskBox {
     pub input: String,
     pub turns: Vec<AskTurn>,
     pub scroll: u16,
+    pub max_scroll: u16,
+    pub follow_bottom: bool,
     pending: Option<Receiver<Result<String, String>>>,
 }
 
@@ -32,6 +34,8 @@ impl AskBox {
             input: String::new(),
             turns,
             scroll: 0,
+            max_scroll: 0,
+            follow_bottom: true,
             pending: None,
         }
     }
@@ -44,12 +48,38 @@ impl AskBox {
         self.project_key = sanitize_key(project_name);
         self.turns = load_history(&self.project_key);
         self.scroll = 0;
+        self.max_scroll = 0;
+        self.follow_bottom = true;
     }
 
     pub fn clear_history(&mut self) {
         self.turns.clear();
         self.scroll = 0;
+        self.max_scroll = 0;
+        self.follow_bottom = true;
         save_history(&self.project_key, &self.turns);
+    }
+
+    pub fn scroll_up(&mut self, lines: u16) {
+        self.follow_bottom = false;
+        self.scroll = self.scroll.saturating_sub(lines);
+    }
+
+    pub fn scroll_down(&mut self, lines: u16) {
+        self.scroll = self.scroll.saturating_add(lines).min(self.max_scroll);
+        if self.scroll >= self.max_scroll {
+            self.follow_bottom = true;
+        }
+    }
+
+    pub fn cancel_pending(&mut self) {
+        if self.pending.take().is_some() {
+            self.turns.push(AskTurn {
+                role: "error".into(),
+                text: "cancelled".into(),
+            });
+            self.follow_bottom = true;
+        }
     }
 
     pub fn is_busy(&self) -> bool {
@@ -67,6 +97,7 @@ impl AskBox {
                     text: reply,
                 });
                 save_history(&self.project_key, &self.turns);
+                self.follow_bottom = true;
                 self.pending = None;
             }
             Ok(Err(err)) => {
@@ -102,6 +133,7 @@ impl AskBox {
             role: "you".into(),
             text: question,
         });
+        self.follow_bottom = true;
         save_history(&self.project_key, &self.turns);
 
         let history: Vec<AskTurn> = self.turns.clone();
@@ -175,6 +207,10 @@ fn build_prompt(
     let mut out = format!(
         "You are paty's built-in assistant.\n\
          Active project: `{project_name}` at `{}`.\n\
+         You can drive paty via its CLI:\n\
+         - `paty list` — list projects and running terminals\n\
+         - `paty add <dir>` — add a folder to the sidebar\n\
+         - `paty open <dir> [--title \"<name>\"] [-- <command...>]` — open a live terminal in paty's sidebar (and optionally run a command like `opencode` or `claude` inside it)\n\
          {issues_rule}\n\
          Keep replies concise and plain text (no wide tables).\n\n",
         project_path.display()
@@ -191,7 +227,14 @@ fn build_prompt(
 
 fn run_agent_cli(cwd: &PathBuf, prompt: &str) -> Result<String, String> {
     if let Ok(out) = Command::new("claude")
-        .args(["-p", prompt, "--output-format", "text"])
+        .args([
+            "-p",
+            prompt,
+            "--output-format",
+            "text",
+            "--permission-mode",
+            "bypassPermissions",
+        ])
         .current_dir(cwd)
         .output()
     {

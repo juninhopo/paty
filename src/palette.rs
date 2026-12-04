@@ -1,3 +1,5 @@
+use crate::input::VimInput;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CommandId {
     OpenTerminal,
@@ -353,7 +355,7 @@ pub enum PaletteMode {
     Prompt {
         kind: PromptKind,
         title: &'static str,
-        value: String,
+        input: VimInput,
         selected: usize,
     },
 }
@@ -454,7 +456,7 @@ impl Palette {
         self.mode = PaletteMode::Prompt {
             kind,
             title,
-            value: initial,
+            input: VimInput::new(initial),
             selected: 0,
         };
     }

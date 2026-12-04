@@ -37,6 +37,37 @@ impl Project {
     }
 }
 
+pub fn load_sidebar_width() -> Option<u16> {
+    let raw = fs::read_to_string(paty_config_path()).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("sidebar_width")?.as_u64().map(|v| v as u16)
+}
+
+pub fn save_sidebar_width(width: u16) {
+    let path = paty_config_path();
+    let mut root: serde_json::Value = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = root.as_object_mut() {
+        obj.insert("sidebar_width".into(), serde_json::json!(width));
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&root) {
+        let _ = fs::write(path, json);
+    }
+}
+
+fn paty_config_path() -> PathBuf {
+    let base = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("paty").join("config.json")
+}
+
 pub fn config_path() -> PathBuf {
     let base = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
