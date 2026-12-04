@@ -4,7 +4,20 @@ A terminal workspace for running coding agents across many projects: a sidebar
 of your projects, the terminals of each one, and what the agent in each terminal
 is doing.
 
-Work in progress, written from scratch in Rust.
+Written from scratch in Rust.
+
+![paty workspace](docs/screenshot-main.png)
+
+<details>
+<summary>More screenshots — Command Palette &amp; Project Home / Ask</summary>
+
+### Command Palette (`Cmd+K` / `m`)
+![paty command palette](docs/screenshot-palette.png)
+
+### Project Home &amp; Ask Assistant (`a` or click project header)
+![paty project home and ask](docs/screenshot-ask.png)
+
+</details>
 
 ## Install
 
