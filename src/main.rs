@@ -1,0 +1,283 @@
+mod ai_stats;
+mod app;
+mod metrics;
+mod palette;
+mod store;
+mod term;
+mod toast;
+mod ui;
+
+use std::env;
+use std::io;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use app::{App, Focus};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::execute;
+use crossterm::terminal::supports_keyboard_enhancement;
+use palette::{GroupKind, PaletteMode};
+use ratatui::DefaultTerminal;
+
+fn main() -> io::Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+
+    if args.first().map(String::as_str) == Some("statusline-hook") {
+        let chain = args
+            .iter()
+            .position(|a| a == "--chain")
+            .and_then(|i| args.get(i + 1))
+            .map(String::as_str);
+        return ai_stats::run_statusline_hook(chain);
+    }
+
+    if args.first().map(String::as_str) == Some("setup-claude") {
+        let msg = ai_stats::setup_claude_hook()?;
+        println!("{msg}");
+        return Ok(());
+    }
+
+    let mut app = App::load();
+
+    if args.first().map(String::as_str) == Some("add") {
+        let targets = if args.len() > 1 {
+            &args[1..]
+        } else {
+            &[".".to_string()][..]
+        };
+        for target in targets {
+            let idx = app.add_and_select(&PathBuf::from(target))?;
+            let project = &app.projects[idx];
+            println!("added {} ({})", project.name, project.display_path());
+        }
+        return Ok(());
+    }
+
+    if let Some(arg) = args.first() {
+        app.add_and_select(&PathBuf::from(arg))?;
+    }
+
+    let mut terminal = ratatui::init();
+    let enhanced_keys = supports_keyboard_enhancement().unwrap_or(false);
+    if enhanced_keys {
+        let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+            | KeyboardEnhancementFlags::REPORT_EVENT_TYPES;
+        let _ = execute!(io::stdout(), PushKeyboardEnhancementFlags(flags));
+    }
+
+    let result = run(&mut terminal, &mut app);
+
+    if enhanced_keys {
+        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+    }
+    ratatui::restore();
+    result
+}
+
+fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
+    loop {
+        app.tick();
+        terminal.draw(|frame| ui::draw(frame, app))?;
+
+        if app.should_quit {
+            return Ok(());
+        }
+
+        let poll_ms = if app.terminals.is_empty() { 200 } else { 16 };
+        if !event::poll(Duration::from_millis(poll_ms))? {
+            continue;
+        }
+
+        if let Event::Key(key) = event::read()? {
+            if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                continue;
+            }
+
+            if app.palette.is_some() {
+                handle_palette_key(app, key);
+            } else if app.show_keys {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Char('?' | 'q')) {
+                    app.show_keys = false;
+                }
+            } else if app.focus == Focus::Terminal {
+                handle_terminal_key(app, key);
+            } else {
+                handle_sidebar_key(app, key);
+            }
+        }
+    }
+}
+
+fn is_cmd_k(key: KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('k' | 'K')) && key.modifiers.contains(KeyModifiers::SUPER)
+}
+
+fn handle_terminal_key(app: &mut App, key: KeyEvent) {
+    if is_cmd_k(key) {
+        app.open_palette();
+        return;
+    }
+    match (key.code, key.modifiers) {
+        (KeyCode::Char('a'), m) if m.contains(KeyModifiers::CONTROL) => {
+            app.swap_focus();
+        }
+        (KeyCode::Char('q'), m) if m.contains(KeyModifiers::CONTROL) => {
+            app.sidebar_visible = !app.sidebar_visible;
+        }
+        _ => {
+            if let Some(term) = app.selected_terminal_mut() {
+                term.write_key(key);
+            }
+        }
+    }
+}
+
+fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
+    if is_cmd_k(key) {
+        app.open_palette();
+        return;
+    }
+    match (key.code, key.modifiers) {
+        (KeyCode::Char('q'), m) if m.contains(KeyModifiers::CONTROL) => {
+            app.sidebar_visible = !app.sidebar_visible;
+        }
+        (KeyCode::Char('q'), _) => app.should_quit = true,
+        (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => app.should_quit = true,
+        (KeyCode::Enter, _) => app.open_or_focus_terminal(),
+        (KeyCode::Char('x'), _) => app.close_selected_terminal(),
+        (KeyCode::Char('d'), _) => app.remove_selected_project(),
+        (KeyCode::Char(' '), _) => app.toggle_collapse_selected(),
+        (KeyCode::Char('h'), _) => app.set_collapsed_selected(true),
+        (KeyCode::Char('l'), _) => app.set_collapsed_selected(false),
+        (KeyCode::Char('G'), _) => app.select_last(),
+        (KeyCode::Char('g'), m) if m.contains(KeyModifiers::SHIFT) => app.select_last(),
+        (KeyCode::Char('g'), _) => app.select_first(),
+        (KeyCode::Char('?'), _) => app.show_keys = true,
+        (KeyCode::Char('/'), m) if m.contains(KeyModifiers::SHIFT) => app.show_keys = true,
+        (KeyCode::Char('a'), m) if m.contains(KeyModifiers::CONTROL) => app.swap_focus(),
+        (KeyCode::Char('m'), _) | (KeyCode::Char('/'), _) => app.open_palette(),
+        (KeyCode::Char('k'), m) if m.contains(KeyModifiers::CONTROL) => app.open_palette(),
+        (KeyCode::Char('J'), _) => app.move_down(),
+        (KeyCode::Char('j'), m) if m.contains(KeyModifiers::SHIFT) => app.move_down(),
+        (KeyCode::Char('K'), _) => app.move_up(),
+        (KeyCode::Char('k'), m) if m.contains(KeyModifiers::SHIFT) => app.move_up(),
+        (KeyCode::Down, m) if m.contains(KeyModifiers::SHIFT) => app.move_down(),
+        (KeyCode::Up, m) if m.contains(KeyModifiers::SHIFT) => app.move_up(),
+        (KeyCode::Down, _) | (KeyCode::Char('j'), _) => app.select_next(),
+        (KeyCode::Up, _) | (KeyCode::Char('k'), _) => app.select_prev(),
+        _ => {}
+    }
+}
+
+fn handle_palette_key(app: &mut App, key: KeyEvent) {
+    if is_cmd_k(key)
+        || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+    {
+        app.palette = None;
+        return;
+    }
+
+    let mode_tag = match app.palette.as_ref().map(|p| &p.mode) {
+        Some(PaletteMode::Groups) => 0,
+        Some(PaletteMode::SubMenu { .. }) => 1,
+        Some(PaletteMode::Prompt { .. }) => 2,
+        None => return,
+    };
+
+    if mode_tag == 2 {
+        match key.code {
+            KeyCode::Esc => {
+                if let Some(palette) = &mut app.palette {
+                    palette.back_to_groups();
+                }
+            }
+            KeyCode::Enter => app.submit_prompt(),
+            KeyCode::Backspace => {
+                if let Some(palette) = &mut app.palette
+                    && let PaletteMode::Prompt { value, .. } = &mut palette.mode
+                {
+                    value.pop();
+                }
+            }
+            KeyCode::Char(c) => {
+                if let Some(palette) = &mut app.palette
+                    && let PaletteMode::Prompt { value, .. } = &mut palette.mode
+                {
+                    value.push(c);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    match key.code {
+        KeyCode::Esc => {
+            if mode_tag == 1 {
+                if let Some(palette) = &mut app.palette {
+                    palette.back_to_groups();
+                }
+            } else {
+                app.palette = None;
+            }
+        }
+        KeyCode::Down => {
+            if let Some(palette) = &mut app.palette {
+                palette.move_down();
+            }
+        }
+        KeyCode::Up => {
+            if let Some(palette) = &mut app.palette {
+                palette.move_up();
+            }
+        }
+        KeyCode::Enter => {
+            if mode_tag == 0 {
+                let picked = app.palette.as_ref().and_then(|p| {
+                    p.filtered_groups()
+                        .get(p.selected)
+                        .map(|(idx, g)| (*idx, &g.kind))
+                });
+                match picked {
+                    Some((group_index, GroupKind::SubMenu(_))) => {
+                        if let Some(palette) = &mut app.palette {
+                            palette.enter_submenu(group_index);
+                        }
+                    }
+                    Some((_, GroupKind::Direct { id, .. })) => {
+                        app.run_command(*id);
+                    }
+                    None => {}
+                }
+            } else if let Some(PaletteMode::SubMenu { group_index }) =
+                app.palette.as_ref().map(|p| &p.mode)
+            {
+                let group_index = *group_index;
+                let cmd = app.palette.as_ref().and_then(|p| {
+                    p.filtered_subcommands(group_index)
+                        .get(p.selected)
+                        .map(|c| c.id)
+                });
+                if let Some(id) = cmd {
+                    app.run_command(id);
+                }
+            }
+        }
+        KeyCode::Backspace => {
+            if let Some(palette) = &mut app.palette {
+                palette.query.pop();
+                palette.clamp_selection();
+            }
+        }
+        KeyCode::Char(c) => {
+            if let Some(palette) = &mut app.palette {
+                palette.query.push(c);
+                palette.clamp_selection();
+            }
+        }
+        _ => {}
+    }
+}
