@@ -3,17 +3,33 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crossterm::event::KeyEvent;
+use ratatui::layout::Rect;
+
 use crate::ai_stats::AiStats;
+use crate::daemon::{DaemonClient, SessionSummary};
 use crate::metrics::Metrics;
 use crate::palette::{CommandId, Palette, PaletteMode, PromptKind};
 use crate::store::{self, Project};
-use crate::term::TerminalSession;
+use crate::term::{self, TermFrame};
 use crate::toast::Toast;
+
+const SIDEBAR_MIN: u16 = 22;
+const SIDEBAR_MAX: u16 = 52;
+const SIDEBAR_DEFAULT: u16 = 30;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Sidebar,
     Terminal,
+}
+
+#[derive(Default)]
+pub struct LayoutHit {
+    pub sidebar_area: Rect,
+    pub main_area: Rect,
+    pub term_inner: Rect,
+    pub project_rows: Vec<(u16, u16, usize)>,
 }
 
 pub struct App {
@@ -22,11 +38,16 @@ pub struct App {
     pub selected: usize,
     pub metrics: Metrics,
     pub ai: AiStats,
+    pub daemon: DaemonClient,
+    pub sessions: HashMap<PathBuf, SessionSummary>,
+    pub active_frame: Option<TermFrame>,
     pub sidebar_visible: bool,
+    pub sidebar_width: u16,
+    pub sidebar_scroll: u16,
     pub focus: Focus,
-    pub terminals: HashMap<PathBuf, TerminalSession>,
     pub collapsed: HashSet<PathBuf>,
     pub pane_size: (u16, u16),
+    pub hit: LayoutHit,
     pub palette: Option<Palette>,
     pub show_keys: bool,
     pub toast: Option<Toast>,
@@ -34,23 +55,30 @@ pub struct App {
 }
 
 impl App {
-    pub fn load() -> Self {
-        Self {
+    pub fn load(daemon: DaemonClient) -> Self {
+        let mut app = Self {
             host: detect_hostname(),
             projects: store::load(),
             selected: 0,
             metrics: Metrics::new(),
             ai: AiStats::new(),
+            daemon,
+            sessions: HashMap::new(),
+            active_frame: None,
             sidebar_visible: true,
+            sidebar_width: SIDEBAR_DEFAULT,
+            sidebar_scroll: 0,
             focus: Focus::Sidebar,
-            terminals: HashMap::new(),
             collapsed: HashSet::new(),
             pane_size: (24, 80),
+            hit: LayoutHit::default(),
             palette: None,
             show_keys: false,
             toast: None,
             should_quit: false,
-        }
+        };
+        app.refresh_sessions();
+        app
     }
 
     pub fn tick(&mut self) {
@@ -59,23 +87,42 @@ impl App {
         if self.toast.as_ref().is_some_and(Toast::is_expired) {
             self.toast = None;
         }
+        self.refresh_sessions();
+    }
+
+    fn refresh_sessions(&mut self) {
+        let list = self.daemon.list();
+        self.sessions.clear();
+        for s in list {
+            self.sessions.insert(s.path.clone(), s);
+        }
 
         let selected_path = self.selected_project().map(|p| p.path.clone());
-        self.terminals.retain(|_, term| term.is_alive());
-        if self.focus == Focus::Terminal {
-            let active_alive = selected_path
-                .as_ref()
-                .is_some_and(|p| self.terminals.contains_key(p));
-            if !active_alive {
+        if let Some(path) = selected_path {
+            if self.sessions.contains_key(&path) {
+                self.active_frame = self.daemon.snapshot(&path);
+            } else {
+                self.active_frame = None;
+                if self.focus == Focus::Terminal {
+                    self.focus = Focus::Sidebar;
+                }
+            }
+        } else {
+            self.active_frame = None;
+            if self.focus == Focus::Terminal {
                 self.focus = Focus::Sidebar;
             }
         }
     }
 
     pub fn sync_pane_size(&mut self, rows: u16, cols: u16) {
+        let changed = self.pane_size != (rows, cols);
         self.pane_size = (rows, cols);
-        if let Some(term) = self.selected_terminal_mut() {
-            term.resize(rows, cols);
+        if changed
+            && let Some(path) = self.selected_project().map(|p| p.path.clone())
+            && self.sessions.contains_key(&path)
+        {
+            self.daemon.resize(&path, rows, cols);
         }
     }
 
@@ -89,14 +136,9 @@ impl App {
         self.projects.get(self.selected)
     }
 
-    pub fn selected_terminal(&self) -> Option<&TerminalSession> {
+    pub fn selected_session(&self) -> Option<&SessionSummary> {
         let path = &self.selected_project()?.path;
-        self.terminals.get(path)
-    }
-
-    pub fn selected_terminal_mut(&mut self) -> Option<&mut TerminalSession> {
-        let path = self.selected_project()?.path.clone();
-        self.terminals.get_mut(&path)
+        self.sessions.get(path)
     }
 
     pub fn open_or_focus_terminal(&mut self) {
@@ -106,44 +148,62 @@ impl App {
         };
         let path = project.path.clone();
         let title = project.name.clone();
+        let (rows, cols) = self.pane_size;
 
-        if !self.terminals.contains_key(&path) {
-            let (rows, cols) = self.pane_size;
-            match TerminalSession::spawn(&path, title, rows, cols) {
-                Ok(term) => {
-                    self.terminals.insert(path, term);
-                }
-                Err(err) => {
-                    self.toast = Some(Toast::warn(format!("terminal failed: {err}")));
-                    return;
-                }
-            }
+        if let Err(err) = self.daemon.open(&path, title, rows, cols) {
+            self.toast = Some(Toast::warn(format!("terminal failed: {err}")));
+            return;
         }
+        self.daemon.resize(&path, rows, cols);
+        self.daemon.ack(&path);
         self.focus = Focus::Terminal;
+        self.refresh_sessions();
     }
 
     pub fn close_selected_terminal(&mut self) {
         let Some(path) = self.selected_project().map(|p| p.path.clone()) else {
             return;
         };
-        if self.terminals.remove(&path).is_some() {
-            self.focus = Focus::Sidebar;
-            self.toast = Some(Toast::info("terminal closed"));
-        } else {
-            self.toast = Some(Toast::warn("no open terminal here"));
+        match self.daemon.close(&path) {
+            Ok(()) => {
+                self.focus = Focus::Sidebar;
+                self.toast = Some(Toast::info("terminal closed"));
+                self.refresh_sessions();
+            }
+            Err(err) => {
+                self.toast = Some(Toast::warn(err));
+            }
+        }
+    }
+
+    pub fn send_key_to_terminal(&mut self, key: KeyEvent) {
+        let Some(path) = self.selected_project().map(|p| p.path.clone()) else {
+            return;
+        };
+        if let Some(bytes) = term::encode_key(key) {
+            self.daemon.input(&path, bytes);
+        }
+    }
+
+    pub fn scroll_terminal(&mut self, delta: isize) {
+        if let Some(path) = self.selected_project().map(|p| p.path.clone())
+            && self.sessions.contains_key(&path)
+        {
+            self.daemon.scroll(&path, delta);
         }
     }
 
     pub fn remove_selected_project(&mut self) {
         if self.selected < self.projects.len() {
             let removed = self.projects.remove(self.selected);
-            self.terminals.remove(&removed.path);
+            let _ = self.daemon.close(&removed.path);
             self.collapsed.remove(&removed.path);
             if self.selected >= self.projects.len() && self.selected > 0 {
                 self.selected -= 1;
             }
             let _ = store::save(&self.projects);
             self.toast = Some(Toast::info(format!("removed {}", removed.name)));
+            self.refresh_sessions();
         } else {
             self.toast = Some(Toast::warn("no project selected"));
         }
@@ -182,10 +242,10 @@ impl App {
     }
 
     pub fn toggle_collapse_selected(&mut self) {
-        if let Some(path) = self.selected_project().map(|p| p.path.clone()) {
-            if !self.collapsed.remove(&path) {
-                self.collapsed.insert(path);
-            }
+        if let Some(path) = self.selected_project().map(|p| p.path.clone())
+            && !self.collapsed.remove(&path)
+        {
+            self.collapsed.insert(path);
         }
     }
 
@@ -215,6 +275,66 @@ impl App {
         }
     }
 
+    pub fn grow_sidebar(&mut self) {
+        self.sidebar_width = (self.sidebar_width + 2).min(SIDEBAR_MAX);
+    }
+
+    pub fn shrink_sidebar(&mut self) {
+        self.sidebar_width = self.sidebar_width.saturating_sub(2).max(SIDEBAR_MIN);
+    }
+
+    pub fn handle_click(&mut self, col: u16, row: u16, open_link: bool) {
+        if self.palette.is_some() || self.show_keys {
+            return;
+        }
+        let pos = ratatui::layout::Position::new(col, row);
+        if open_link && self.hit.term_inner.contains(pos) {
+            let rel_row = (row - self.hit.term_inner.y) as usize;
+            let rel_col = (col - self.hit.term_inner.x) as usize;
+            if let Some(frame) = &self.active_frame
+                && let Some(url) = term::url_at(frame, rel_row, rel_col)
+            {
+                open_url_in_browser(&url);
+                self.toast = Some(Toast::info(format!("opened {url}")));
+                return;
+            }
+        }
+        if self.sidebar_visible && self.hit.sidebar_area.contains(pos) {
+            self.focus = Focus::Sidebar;
+            if let Some((_, _, idx)) = self
+                .hit
+                .project_rows
+                .iter()
+                .find(|(y0, y1, _)| row >= *y0 && row < *y1)
+                .copied()
+            {
+                if self.selected == idx {
+                    self.open_or_focus_terminal();
+                } else {
+                    self.selected = idx;
+                }
+            }
+        } else if self.hit.main_area.contains(pos) {
+            self.open_or_focus_terminal();
+        }
+    }
+
+    pub fn handle_scroll(&mut self, col: u16, row: u16, up: bool) {
+        if self.palette.is_some() || self.show_keys {
+            return;
+        }
+        let pos = ratatui::layout::Position::new(col, row);
+        if self.sidebar_visible && self.hit.sidebar_area.contains(pos) {
+            if up {
+                self.select_prev();
+            } else {
+                self.select_next();
+            }
+        } else if self.hit.main_area.contains(pos) {
+            self.scroll_terminal(if up { 3 } else { -3 });
+        }
+    }
+
     pub fn open_palette(&mut self) {
         self.palette = Some(Palette::open());
     }
@@ -230,7 +350,7 @@ impl App {
                 self.close_selected_terminal();
             }
             CommandId::RenameTerminal => {
-                let current = self.selected_terminal().map(|t| t.display_title());
+                let current = self.selected_session().map(|s| s.title.clone());
                 if let Some(title) = current {
                     if let Some(palette) = &mut self.palette {
                         palette.start_prompt(PromptKind::RenameTerminal, "Terminal title", title);
@@ -272,16 +392,29 @@ impl App {
             CommandId::ToggleSidebar => {
                 self.palette = None;
                 self.sidebar_visible = !self.sidebar_visible;
-                if !self.sidebar_visible && self.selected_terminal().is_some() {
+                if !self.sidebar_visible && self.selected_session().is_some() {
                     self.focus = Focus::Terminal;
                 }
+            }
+            CommandId::GrowSidebar => {
+                self.palette = None;
+                self.grow_sidebar();
+            }
+            CommandId::ShrinkSidebar => {
+                self.palette = None;
+                self.shrink_sidebar();
             }
             CommandId::SwapFocus => {
                 self.palette = None;
                 self.swap_focus();
             }
-            CommandId::Quit => {
+            CommandId::Detach => {
                 self.palette = None;
+                self.should_quit = true;
+            }
+            CommandId::StopDaemon => {
+                self.palette = None;
+                self.daemon.shutdown();
                 self.should_quit = true;
             }
         }
@@ -326,13 +459,31 @@ impl App {
                     self.toast = Some(Toast::warn("title cannot be empty"));
                     return;
                 }
-                if let Some(term) = self.selected_terminal_mut() {
-                    term.set_custom_title(trimmed.to_string());
-                    self.toast = Some(Toast::info(format!("terminal renamed to {trimmed}")));
+                if let Some(path) = self.selected_project().map(|p| p.path.clone()) {
+                    match self.daemon.rename(&path, trimmed.to_string()) {
+                        Ok(()) => {
+                            self.toast = Some(Toast::info(format!("terminal renamed to {trimmed}")));
+                        }
+                        Err(err) => {
+                            self.toast = Some(Toast::warn(err));
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+fn open_url_in_browser(url: &str) {
+    let url = url.to_string();
+    std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        let _ = Command::new("open").arg(&url).status();
+        #[cfg(target_os = "linux")]
+        let _ = Command::new("xdg-open").arg(&url).status();
+        #[cfg(target_os = "windows")]
+        let _ = Command::new("cmd").args(["/C", "start", "", &url]).status();
+    });
 }
 
 fn detect_hostname() -> String {

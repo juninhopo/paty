@@ -5,7 +5,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 
 use crate::app::{App, Focus};
+use crate::daemon::SessionSummary;
 use crate::palette::{GROUPS, GroupKind, Palette, PaletteMode};
+use crate::term;
 use crate::toast::{Toast, ToastLevel};
 
 const ACCENT: Color = Color::Rgb(166, 138, 224);
@@ -26,15 +28,21 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let [body, status] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
 
+    app.hit.project_rows.clear();
+
     let main_area = if app.sidebar_visible {
+        let width = app.sidebar_width.min(body.width.saturating_sub(20));
         let [sidebar, main] =
-            Layout::horizontal([Constraint::Length(30), Constraint::Fill(1)]).areas(body);
+            Layout::horizontal([Constraint::Length(width), Constraint::Fill(1)]).areas(body);
+        app.hit.sidebar_area = sidebar;
         draw_sidebar(frame, sidebar, app);
         main
     } else {
+        app.hit.sidebar_area = Rect::default();
         body
     };
 
+    app.hit.main_area = main_area;
     draw_main(frame, main_area, app);
     draw_status_bar(frame, status, app);
 
@@ -49,7 +57,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 }
 
-fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
+fn draw_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     let border_color = if app.focus == Focus::Sidebar {
         ACCENT
     } else {
@@ -112,7 +120,11 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
         ]));
     }
 
+    let mut raw_rows: Vec<(u16, u16, usize)> = Vec::new();
+    let mut selected_span: Option<(u16, u16)> = None;
+
     for (idx, project) in app.projects.iter().enumerate() {
+        let line_start = lines.len() as u16;
         let is_selected = idx == app.selected;
         let color = project.color();
         let display_path = project.display_path();
@@ -125,26 +137,41 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
             ),
         ]));
 
-        let term = app.terminals.get(&project.path);
+        let session = app.sessions.get(&project.path);
         let is_collapsed = app.collapsed.contains(&project.path);
         let caret = if is_collapsed { "▸" } else { "▾" };
+        let attention = session.is_some_and(|s| s.needs_attention);
+        let bang = if attention { "! " } else { "" };
 
         if is_selected {
             let folder_prefix = format!("  {caret} ");
-            let used = 1 + folder_prefix.chars().count() + project.name.chars().count();
+            let used = 1
+                + folder_prefix.chars().count()
+                + project.name.chars().count()
+                + bang.chars().count();
             let folder_pad = " ".repeat(row_width.saturating_sub(used));
-            lines.push(Line::from(vec![
+            let mut spans = vec![
                 Span::styled("▌", Style::new().fg(color).bg(SELECT_BG)),
                 Span::styled(folder_prefix, Style::new().fg(color).bg(SELECT_BG)),
                 Span::styled(
                     format!("{}{folder_pad}", project.name),
                     Style::new().fg(Color::White).bg(SELECT_BG),
                 ),
-            ]));
+            ];
+            if attention {
+                spans.push(Span::styled(
+                    bang,
+                    Style::new()
+                        .fg(WARN_COLOR)
+                        .bg(SELECT_BG)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            lines.push(Line::from(spans));
 
             if !is_collapsed {
-                if let Some(term) = term {
-                    lines.push(terminal_status_line(term, row_width, Some((color, SELECT_BG))));
+                if let Some(session) = session {
+                    lines.push(terminal_status_line(session, row_width, Some((color, SELECT_BG))));
                 } else {
                     let path_text = format!("    {ICON_TERM}  {display_path}");
                     let path_pad = " ".repeat(row_width.saturating_sub(path_text.chars().count() + 1));
@@ -158,14 +185,27 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
                 }
             }
         } else {
-            lines.push(Line::from(vec![
-                Span::styled(format!("   {caret} "), Style::new().fg(color)),
+            let folder_prefix = format!("   {caret} ");
+            let used = folder_prefix.chars().count()
+                + project.name.chars().count()
+                + bang.chars().count();
+            let folder_pad = " ".repeat(row_width.saturating_sub(used));
+            let mut spans = vec![
+                Span::styled(folder_prefix, Style::new().fg(color)),
                 Span::styled(&project.name, Style::new().fg(Color::White)),
-            ]));
+            ];
+            if attention {
+                spans.push(Span::raw(folder_pad));
+                spans.push(Span::styled(
+                    bang,
+                    Style::new().fg(WARN_COLOR).add_modifier(Modifier::BOLD),
+                ));
+            }
+            lines.push(Line::from(spans));
 
             if !is_collapsed {
-                if let Some(term) = term {
-                    lines.push(terminal_status_line(term, row_width, None));
+                if let Some(session) = session {
+                    lines.push(terminal_status_line(session, row_width, None));
                 } else {
                     lines.push(Line::from(vec![
                         Span::styled(format!("     {ICON_TERM}  "), Style::new().fg(TEXT_DIM)),
@@ -175,10 +215,43 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
             }
         }
 
+        let line_end = lines.len() as u16;
+        raw_rows.push((line_start, line_end, idx));
+        if is_selected {
+            selected_span = Some((line_start, line_end));
+        }
         lines.push(Line::from(""));
     }
 
-    frame.render_widget(Paragraph::new(lines), list);
+    let total_lines = lines.len() as u16;
+    let visible = list.height;
+    let max_scroll = total_lines.saturating_sub(visible);
+    if let Some((sel_start, sel_end)) = selected_span {
+        if sel_start < app.sidebar_scroll {
+            app.sidebar_scroll = sel_start;
+        } else if sel_end > app.sidebar_scroll.saturating_add(visible) {
+            app.sidebar_scroll = sel_end.saturating_sub(visible);
+        }
+    }
+    app.sidebar_scroll = app.sidebar_scroll.min(max_scroll);
+
+    for (line_start, line_end, idx) in raw_rows {
+        if line_end <= app.sidebar_scroll {
+            continue;
+        }
+        let vis_start = line_start.saturating_sub(app.sidebar_scroll);
+        let vis_end = line_end.saturating_sub(app.sidebar_scroll);
+        if vis_start >= visible {
+            continue;
+        }
+        app.hit.project_rows.push((
+            list.y + vis_start,
+            list.y + vis_end.min(visible),
+            idx,
+        ));
+    }
+
+    frame.render_widget(Paragraph::new(lines).scroll((app.sidebar_scroll, 0)), list);
 
     let hints = Line::from(vec![
         Span::styled(" m", Style::new().fg(ACCENT)),
@@ -198,9 +271,9 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
     let (title_text, title_color, subtitle) = match app.selected_project() {
         Some(p) => {
             let sub = app
-                .terminals
+                .sessions
                 .get(&p.path)
-                .map(|t| t.display_title())
+                .map(|s| s.title.clone())
                 .unwrap_or_else(|| p.display_path());
             (p.name.clone(), p.color(), sub)
         }
@@ -240,7 +313,21 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
         .border_style(Style::new().fg(border_color))
         .title(pane_title);
 
-    if app.focus == Focus::Terminal {
+    let scroll_offset = app
+        .active_frame
+        .as_ref()
+        .map(|f| f.scroll_offset)
+        .unwrap_or(0);
+
+    if scroll_offset > 0 {
+        block = block.title_top(
+            Line::from(Span::styled(
+                format!(" ↑ {scroll_offset} lines "),
+                Style::new().fg(WARN_COLOR).add_modifier(Modifier::BOLD),
+            ))
+            .right_aligned(),
+        );
+    } else if app.focus == Focus::Terminal {
         block = block.title_top(
             Line::from(Span::styled(" Ctrl+A sidebar ", Style::new().fg(TEXT_DIM)))
                 .right_aligned(),
@@ -250,11 +337,12 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
     let inner = block.inner(pane);
     frame.render_widget(block, pane);
 
+    app.hit.term_inner = inner;
     app.sync_pane_size(inner.height, inner.width);
 
     let show_cursor = app.focus == Focus::Terminal && app.palette.is_none();
-    if let Some(term) = app.selected_terminal() {
-        term.render(frame, inner, show_cursor);
+    if let Some(term_frame) = &app.active_frame {
+        term::render_frame(term_frame, frame, inner, show_cursor);
     } else {
         let hint = Line::from(vec![
             Span::styled(" Press ", Style::new().fg(TEXT_DIM)),
@@ -268,7 +356,7 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
 fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App) {
     let project = app.selected_project();
     let ai = app.ai.snapshot_for(project.map(|p| p.path.as_path()));
-    let term = app.selected_terminal();
+    let session = app.selected_session();
 
     let mut left_spans = vec![Span::styled(" ☾", Style::new().fg(ACCENT))];
 
@@ -294,16 +382,16 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App) {
             Style::new().fg(p.color()).add_modifier(Modifier::BOLD),
         ));
         left_spans.push(Span::styled(" › ", Style::new().fg(TEXT_DIM)));
-        if let Some(t) = term {
-            let (mark, mark_color) = if t.is_busy() {
+        if let Some(s) = session {
+            let (mark, mark_color) = if s.busy {
                 ("●", OK_COLOR)
             } else {
                 ("✓", TEXT_DIM)
             };
             left_spans.push(Span::styled(format!("{mark} "), Style::new().fg(mark_color)));
-            left_spans.push(Span::styled(t.display_title(), Style::new().fg(Color::White)));
+            left_spans.push(Span::styled(s.title.clone(), Style::new().fg(Color::White)));
             left_spans.push(Span::styled(
-                format!(" {}", t.idle_age()),
+                format!(" {}", term::format_idle_age(s.idle_secs)),
                 Style::new().fg(TEXT_DIM),
             ));
         } else {
@@ -625,8 +713,8 @@ fn draw_palette(frame: &mut Frame, root: Rect, app: &App, palette: &Palette) {
 }
 
 fn draw_keys(frame: &mut Frame, root: Rect) {
-    let width = 56.min(root.width.saturating_sub(4));
-    let height = 20.min(root.height.saturating_sub(4));
+    let width = 58.min(root.width.saturating_sub(4));
+    let height = 22.min(root.height.saturating_sub(4));
     let area = Rect {
         x: root.x + (root.width.saturating_sub(width)) / 2,
         y: root.y + (root.height.saturating_sub(height)) / 2,
@@ -658,11 +746,13 @@ fn draw_keys(frame: &mut Frame, root: Rect) {
         ("Enter", "Open or focus terminal"),
         ("x", "Close project terminal"),
         ("d", "Remove project from sidebar"),
-        ("Ctrl+A", "Swap focus (sidebar ↔ terminal)"),
+        ("Ctrl+A / Ctrl+H/L", "Swap focus (sidebar ↔ terminal)"),
         ("Ctrl+Q", "Toggle sidebar"),
+        ("Alt+= / Alt+-", "Grow / shrink sidebar"),
+        ("Mouse / Shift+PgUp", "Scroll terminal history"),
         ("Cmd+K / Ctrl+K / m", "Command palette"),
         ("?", "Show this keys list"),
-        ("q", "Quit paty (from sidebar)"),
+        ("q", "Detach (keep terminals alive)"),
     ];
 
     let mut lines = Vec::new();
@@ -712,20 +802,20 @@ fn draw_palette_input(frame: &mut Frame, area: Rect, title: &str, value: &str, e
 }
 
 fn terminal_status_line(
-    term: &crate::term::TerminalSession,
+    session: &SessionSummary,
     row_width: usize,
     selected: Option<(Color, Color)>,
 ) -> Line<'static> {
     let bg = selected.map(|(_, b)| b).unwrap_or(Color::Reset);
-    let (mark, mark_color) = if term.is_busy() {
+    let (mark, mark_color) = if session.busy {
         ("●", OK_COLOR)
     } else {
         ("✓", TEXT_DIM)
     };
-    let age = format!("{} ", term.idle_age());
+    let age = format!("{} ", term::format_idle_age(session.idle_secs));
     let prefix_len = if selected.is_some() { 6 } else { 7 };
     let max_title = row_width.saturating_sub(prefix_len + age.chars().count() + 1);
-    let title = truncate_chars(&term.display_title(), max_title);
+    let title = truncate_chars(&session.title, max_title);
 
     let used = prefix_len + title.chars().count() + age.chars().count();
     let pad = " ".repeat(row_width.saturating_sub(used));

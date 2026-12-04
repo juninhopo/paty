@@ -9,8 +9,11 @@ pub enum CommandId {
     MoveProjectUp,
     MoveProjectDown,
     ToggleSidebar,
+    GrowSidebar,
+    ShrinkSidebar,
     SwapFocus,
-    Quit,
+    Detach,
+    StopDaemon,
 }
 
 pub struct SubCommand {
@@ -21,6 +24,7 @@ pub struct SubCommand {
 
 pub enum GroupKind {
     SubMenu(&'static [SubCommand]),
+    #[allow(dead_code)]
     Direct {
         id: CommandId,
         description: &'static str,
@@ -90,6 +94,29 @@ const LAYOUT_COMMANDS: &[SubCommand] = &[
         label: "Toggle sidebar",
         shortcut: "Ctrl+Q",
     },
+    SubCommand {
+        id: CommandId::GrowSidebar,
+        label: "Grow sidebar",
+        shortcut: "Alt+=",
+    },
+    SubCommand {
+        id: CommandId::ShrinkSidebar,
+        label: "Shrink sidebar",
+        shortcut: "Alt+-",
+    },
+];
+
+const QUIT_COMMANDS: &[SubCommand] = &[
+    SubCommand {
+        id: CommandId::Detach,
+        label: "Detach (keep terminals running)",
+        shortcut: "q",
+    },
+    SubCommand {
+        id: CommandId::StopDaemon,
+        label: "Stop daemon (close all terminals)",
+        shortcut: "",
+    },
 ];
 
 pub const GROUPS: &[CommandGroup] = &[
@@ -107,11 +134,7 @@ pub const GROUPS: &[CommandGroup] = &[
     },
     CommandGroup {
         name: "Quit",
-        kind: GroupKind::Direct {
-            id: CommandId::Quit,
-            description: "quit paty",
-            shortcut: "q",
-        },
+        kind: GroupKind::SubMenu(QUIT_COMMANDS),
     },
 ];
 

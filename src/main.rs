@@ -1,5 +1,6 @@
 mod ai_stats;
 mod app;
+mod daemon;
 mod metrics;
 mod palette;
 mod store;
@@ -14,7 +15,8 @@ use std::time::Duration;
 
 use app::{App, Focus};
 use crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEventKind,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
@@ -24,6 +26,19 @@ use ratatui::DefaultTerminal;
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
+
+    if args.first().map(String::as_str) == Some("daemon") {
+        return daemon::run_server();
+    }
+
+    if args.first().map(String::as_str) == Some("stop") {
+        if daemon::DaemonClient::stop_if_running()? {
+            println!("paty daemon stopped");
+        } else {
+            println!("paty daemon is not running");
+        }
+        return Ok(());
+    }
 
     if args.first().map(String::as_str) == Some("statusline-hook") {
         let chain = args
@@ -40,27 +55,30 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
 
-    let mut app = App::load();
-
     if args.first().map(String::as_str) == Some("add") {
+        let mut projects = store::load();
         let targets = if args.len() > 1 {
             &args[1..]
         } else {
             &[".".to_string()][..]
         };
         for target in targets {
-            let idx = app.add_and_select(&PathBuf::from(target))?;
-            let project = &app.projects[idx];
+            let idx = store::add_folder(&mut projects, &PathBuf::from(target))?;
+            let project = &projects[idx];
             println!("added {} ({})", project.name, project.display_path());
         }
         return Ok(());
     }
+
+    let client = daemon::DaemonClient::connect_or_spawn()?;
+    let mut app = App::load(client);
 
     if let Some(arg) = args.first() {
         app.add_and_select(&PathBuf::from(arg))?;
     }
 
     let mut terminal = ratatui::init();
+    let _ = execute!(io::stdout(), EnableMouseCapture);
     let enhanced_keys = supports_keyboard_enhancement().unwrap_or(false);
     if enhanced_keys {
         let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
@@ -73,6 +91,7 @@ fn main() -> io::Result<()> {
     if enhanced_keys {
         let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
     }
+    let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -86,27 +105,44 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
             return Ok(());
         }
 
-        let poll_ms = if app.terminals.is_empty() { 200 } else { 16 };
+        let poll_ms = if app.sessions.is_empty() { 200 } else { 16 };
         if !event::poll(Duration::from_millis(poll_ms))? {
             continue;
         }
 
-        if let Event::Key(key) = event::read()? {
-            if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                continue;
-            }
-
-            if app.palette.is_some() {
-                handle_palette_key(app, key);
-            } else if app.show_keys {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Char('?' | 'q')) {
-                    app.show_keys = false;
+        match event::read()? {
+            Event::Key(key) => {
+                if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                    continue;
                 }
-            } else if app.focus == Focus::Terminal {
-                handle_terminal_key(app, key);
-            } else {
-                handle_sidebar_key(app, key);
+
+                if app.palette.is_some() {
+                    handle_palette_key(app, key);
+                } else if app.show_keys {
+                    if matches!(key.code, KeyCode::Esc | KeyCode::Char('?' | 'q')) {
+                        app.show_keys = false;
+                    }
+                } else if app.focus == Focus::Terminal {
+                    handle_terminal_key(app, key);
+                } else {
+                    handle_sidebar_key(app, key);
+                }
             }
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let open_link = mouse.modifiers.contains(KeyModifiers::SUPER)
+                        || mouse.modifiers.contains(KeyModifiers::CONTROL);
+                    app.handle_click(mouse.column, mouse.row, open_link);
+                }
+                MouseEventKind::ScrollUp => {
+                    app.handle_scroll(mouse.column, mouse.row, true);
+                }
+                MouseEventKind::ScrollDown => {
+                    app.handle_scroll(mouse.column, mouse.row, false);
+                }
+                _ => {}
+            },
+            _ => {}
         }
     }
 }
@@ -124,13 +160,27 @@ fn handle_terminal_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Char('a'), m) if m.contains(KeyModifiers::CONTROL) => {
             app.swap_focus();
         }
+        (KeyCode::Char('h'), m) if m.contains(KeyModifiers::CONTROL) => {
+            app.sidebar_visible = true;
+            app.focus = Focus::Sidebar;
+        }
         (KeyCode::Char('q'), m) if m.contains(KeyModifiers::CONTROL) => {
             app.sidebar_visible = !app.sidebar_visible;
         }
+        (KeyCode::Char('=' | '+'), m) if m.contains(KeyModifiers::ALT) => {
+            app.grow_sidebar();
+        }
+        (KeyCode::Char('-'), m) if m.contains(KeyModifiers::ALT) => {
+            app.shrink_sidebar();
+        }
+        (KeyCode::PageUp, m) if m.contains(KeyModifiers::SHIFT) => {
+            app.scroll_terminal(10);
+        }
+        (KeyCode::PageDown, m) if m.contains(KeyModifiers::SHIFT) => {
+            app.scroll_terminal(-10);
+        }
         _ => {
-            if let Some(term) = app.selected_terminal_mut() {
-                term.write_key(key);
-            }
+            app.send_key_to_terminal(key);
         }
     }
 }
@@ -144,12 +194,21 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Char('q'), m) if m.contains(KeyModifiers::CONTROL) => {
             app.sidebar_visible = !app.sidebar_visible;
         }
+        (KeyCode::Char('=' | '+'), m) if m.contains(KeyModifiers::ALT) => {
+            app.grow_sidebar();
+        }
+        (KeyCode::Char('-'), m) if m.contains(KeyModifiers::ALT) => {
+            app.shrink_sidebar();
+        }
         (KeyCode::Char('q'), _) => app.should_quit = true,
         (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => app.should_quit = true,
         (KeyCode::Enter, _) => app.open_or_focus_terminal(),
         (KeyCode::Char('x'), _) => app.close_selected_terminal(),
         (KeyCode::Char('d'), _) => app.remove_selected_project(),
         (KeyCode::Char(' '), _) => app.toggle_collapse_selected(),
+        (KeyCode::Char('l'), m) if m.contains(KeyModifiers::CONTROL) => {
+            app.open_or_focus_terminal();
+        }
         (KeyCode::Char('h'), _) => app.set_collapsed_selected(true),
         (KeyCode::Char('l'), _) => app.set_collapsed_selected(false),
         (KeyCode::Char('G'), _) => app.select_last(),

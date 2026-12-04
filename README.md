@@ -15,14 +15,26 @@ cargo install --path .
 ## Usage
 
 ```sh
-paty                         # open paty
+paty                         # open paty (reattaches to running sessions)
 paty .                       # add the current folder and open paty
 paty add ~/path/to/project   # add one or more folders without opening the TUI
+paty stop                    # stop the background daemon and close all terminals
 ```
 
 Projects are stored locally on your machine at `~/.config/paty/projects.json`.
 Plain folders (including folders that contain multiple git repositories) work
 out of the box.
+
+## Features
+
+- **Background daemon:** quitting with `q` detaches without killing running
+  shells or agents; reopening `paty` reattaches automatically.
+- **Mouse & scrollback:** click projects/panes, scroll 5000 lines of terminal
+  history, and `Cmd+Click` (or `Ctrl+Click`) any URL in a terminal to open it.
+- **Attention alerts:** shows `!` in the sidebar and sends a native OS
+  notification when a terminal or agent requests attention.
+- **Status bar telemetry:** live CPU, RAM, and Claude Code model, effort,
+  context usage, and 5h/7d rate limits.
 
 ## Keybindings
 
@@ -35,11 +47,18 @@ out of the box.
 | `Enter` | Open or focus project terminal |
 | `x` | Close project terminal |
 | `d` | Remove project from sidebar |
-| `Ctrl+A` | Swap focus (sidebar ↔ terminal) |
+| `Ctrl+A` / `Ctrl+H` / `Ctrl+L` | Swap focus (sidebar ↔ terminal) |
 | `Ctrl+Q` | Toggle sidebar |
+| `Alt+=` / `Alt+-` | Grow / shrink sidebar |
+| `Mouse wheel` / `Shift+PgUp/PgDn` | Scroll terminal history |
+| `Cmd+Click` / `Ctrl+Click` | Open URL under cursor |
 | `Cmd+K` / `Ctrl+K` / `m` | Open command palette |
 | `?` | Show keybindings |
-| `q` | Quit (from sidebar) |
+| `q` | Detach (keep terminals running) |
+
+## License
+
+MIT — see [LICENSE](LICENSE).
 
 ## Credits
 

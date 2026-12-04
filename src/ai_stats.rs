@@ -111,8 +111,18 @@ impl AiStats {
         let freshest = self.sessions.iter().max_by_key(|s| s.updated_at);
         let session = matched.or(freshest);
 
-        let five_hour = freshest.and_then(|s| s.five_hour.clone());
-        let seven_day = freshest.and_then(|s| s.seven_day.clone());
+        let five_hour = self
+            .sessions
+            .iter()
+            .filter(|s| s.five_hour.is_some())
+            .max_by_key(|s| s.updated_at)
+            .and_then(|s| s.five_hour.clone());
+        let seven_day = self
+            .sessions
+            .iter()
+            .filter(|s| s.seven_day.is_some())
+            .max_by_key(|s| s.updated_at)
+            .and_then(|s| s.seven_day.clone());
 
         AiSnapshot {
             model: session.and_then(|s| s.model.clone()),
@@ -183,7 +193,7 @@ pub fn setup_claude_hook() -> io::Result<String> {
         .map(str::to_string);
 
     if let Some(cmd) = &existing_cmd
-        && cmd.contains("paty statusline-hook")
+        && (cmd.contains("paty statusline-hook") || cmd.contains("lune-statusline.sh"))
     {
         return Ok("Claude Code statusLine hook already configured.".into());
     }
@@ -217,32 +227,58 @@ pub fn setup_claude_hook() -> io::Result<String> {
 }
 
 fn read_telemetry_files() -> Vec<SessionTelemetry> {
-    let dir = telemetry_dir();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
+    let mut dirs = vec![telemetry_dir()];
+    if let Some(alt) = external_statusline_dir()
+        && alt != dirs[0]
+    {
+        dirs.push(alt);
+    }
+
     let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
-        if let Some(ts) = modified
-            && ts.elapsed().unwrap_or_default() > MAX_STALE
-        {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&path) else {
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        let state = val.get("state").unwrap_or(&val);
-        out.push(parse_session(state, modified));
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
+            if let Some(ts) = modified
+                && ts.elapsed().unwrap_or_default() > MAX_STALE
+            {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let state = val.get("state").unwrap_or(&val);
+            out.push(parse_session(state, modified));
+        }
     }
     out
+}
+
+/// If another tool's statusLine wrapper (e.g. lune) is currently active in `~/.claude/settings.json`,
+/// read its JSON output directory too so paty stays live without fighting over `settings.json`.
+fn external_statusline_dir() -> Option<PathBuf> {
+    let claude = home_dir()?.join(".claude");
+    let script = fs::read_to_string(claude.join("lune-statusline.sh")).ok()?;
+    for line in script.lines().take(10) {
+        if let Some(rest) = line.strip_prefix("dir='")
+            && let Some(path) = rest.strip_suffix('\'')
+        {
+            let dir = PathBuf::from(path);
+            if dir.is_dir() {
+                return Some(dir);
+            }
+        }
+    }
+    None
 }
 
 fn parse_session(val: &Value, updated_at: Option<SystemTime>) -> SessionTelemetry {

@@ -11,6 +11,68 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TermColor {
+    Default,
+    Idx(u8),
+    Rgb(u8, u8, u8),
+}
+
+impl TermColor {
+    fn to_ratatui(self) -> Option<Color> {
+        match self {
+            TermColor::Default => None,
+            TermColor::Idx(i) => Some(Color::Indexed(i)),
+            TermColor::Rgb(r, g, b) => Some(Color::Rgb(r, g, b)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunStyle {
+    pub fg: TermColor,
+    pub bg: TermColor,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+}
+
+impl RunStyle {
+    fn to_ratatui(self) -> Style {
+        let mut style = Style::new();
+        if let Some(c) = self.fg.to_ratatui() {
+            style = style.fg(c);
+        }
+        if let Some(c) = self.bg.to_ratatui() {
+            style = style.bg(c);
+        }
+        if self.bold {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        if self.italic {
+            style = style.add_modifier(Modifier::ITALIC);
+        }
+        if self.underline {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        style
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StyledRun {
+    pub text: String,
+    pub style: RunStyle,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TermFrame {
+    pub rows: Vec<Vec<StyledRun>>,
+    pub cursor: Option<(u16, u16)>,
+    pub scroll_offset: usize,
+}
 
 pub struct TerminalSession {
     default_title: String,
@@ -20,6 +82,7 @@ pub struct TerminalSession {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     alive: Arc<AtomicBool>,
+    attention: Arc<AtomicBool>,
     last_activity: Arc<Mutex<Instant>>,
     size: (u16, u16),
 }
@@ -49,24 +112,33 @@ impl TerminalSession {
         let mut reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
         let writer = pair.master.take_writer().map_err(io::Error::other)?;
 
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 1000)));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 5000)));
         let alive = Arc::new(AtomicBool::new(true));
+        let attention = Arc::new(AtomicBool::new(false));
         let last_activity = Arc::new(Mutex::new(Instant::now()));
 
         let parser_bg = Arc::clone(&parser);
         let alive_bg = Arc::clone(&alive);
+        let attention_bg = Arc::clone(&attention);
         let activity_bg = Arc::clone(&last_activity);
+        let notify_title = title.clone();
         thread::spawn(move || {
             let mut buf = [0u8; 8192];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        let chunk = &buf[..n];
                         if let Ok(mut p) = parser_bg.lock() {
-                            p.process(&buf[..n]);
+                            p.process(chunk);
                         }
                         if let Ok(mut ts) = activity_bg.lock() {
                             *ts = Instant::now();
+                        }
+                        if contains_attention_signal(chunk)
+                            && !attention_bg.swap(true, Ordering::Relaxed)
+                        {
+                            send_os_notification(&notify_title);
                         }
                     }
                 }
@@ -82,6 +154,7 @@ impl TerminalSession {
             master: pair.master,
             child,
             alive,
+            attention,
             last_activity,
             size: (rows, cols),
         })
@@ -111,35 +184,62 @@ impl TerminalSession {
             .unwrap_or(false)
     }
 
-    pub fn idle_age(&self) -> String {
-        let secs = self
-            .last_activity
+    pub fn idle_secs(&self) -> u64 {
+        self.last_activity
             .lock()
             .map(|ts| ts.elapsed().as_secs())
-            .unwrap_or(0);
-        if secs < 60 {
-            format!("{secs}s")
-        } else if secs < 3600 {
-            format!("{}m", secs / 60)
-        } else if secs < 86400 {
-            format!("{}h", secs / 3600)
-        } else {
-            format!("{}d", secs / 86400)
-        }
+            .unwrap_or(0)
     }
 
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
     }
 
-    pub fn write_key(&mut self, key: KeyEvent) {
-        if let Some(bytes) = encode_key(key) {
-            let _ = self.writer.write_all(&bytes);
-            let _ = self.writer.flush();
-            if let Ok(mut ts) = self.last_activity.lock() {
-                *ts = Instant::now();
-            }
+    pub fn needs_attention(&self) -> bool {
+        self.attention.load(Ordering::Relaxed)
+    }
+
+    pub fn clear_attention(&self) {
+        self.attention.store(false, Ordering::Relaxed);
+    }
+
+    pub fn write_raw(&mut self, bytes: &[u8]) {
+        self.reset_scroll();
+        self.clear_attention();
+        let _ = self.writer.write_all(bytes);
+        let _ = self.writer.flush();
+        if let Ok(mut ts) = self.last_activity.lock() {
+            *ts = Instant::now();
         }
+    }
+
+    pub fn scroll_up(&mut self, lines: usize) {
+        if let Ok(mut p) = self.parser.lock() {
+            let current = p.screen().scrollback();
+            p.set_scrollback(current.saturating_add(lines));
+        }
+    }
+
+    pub fn scroll_down(&mut self, lines: usize) {
+        if let Ok(mut p) = self.parser.lock() {
+            let current = p.screen().scrollback();
+            p.set_scrollback(current.saturating_sub(lines));
+        }
+    }
+
+    pub fn reset_scroll(&mut self) {
+        if let Ok(mut p) = self.parser.lock()
+            && p.screen().scrollback() > 0
+        {
+            p.set_scrollback(0);
+        }
+    }
+
+    pub fn scroll_offset(&self) -> usize {
+        self.parser
+            .lock()
+            .map(|p| p.screen().scrollback())
+            .unwrap_or(0)
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
@@ -160,35 +260,56 @@ impl TerminalSession {
         }
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect, focused: bool) {
+    pub fn snapshot(&self) -> TermFrame {
         let Ok(parser) = self.parser.lock() else {
-            return;
+            return TermFrame {
+                rows: Vec::new(),
+                cursor: None,
+                scroll_offset: 0,
+            };
         };
         let screen = parser.screen();
-        let buf = frame.buffer_mut();
+        let (height, width) = screen.size();
+        let mut rows = Vec::with_capacity(height as usize);
 
-        for row in 0..area.height {
-            for col in 0..area.width {
-                let Some(cell) = screen.cell(row, col) else {
+        for r in 0..height {
+            let mut runs: Vec<StyledRun> = Vec::new();
+            for c in 0..width {
+                let Some(cell) = screen.cell(r, c) else {
                     continue;
                 };
                 if cell.is_wide_continuation() {
                     continue;
                 }
-                let x = area.x + col;
-                let y = area.y + row;
-                let target = &mut buf[(x, y)];
-                let contents = cell.contents();
-                target.set_symbol(if contents.is_empty() { " " } else { &contents });
-                target.set_style(cell_style(cell));
+                let style = extract_style(cell);
+                let sym = cell.contents();
+                let ch = if sym.is_empty() { " " } else { &sym };
+                if let Some(last) = runs.last_mut()
+                    && last.style == style
+                {
+                    last.text.push_str(ch);
+                } else {
+                    runs.push(StyledRun {
+                        text: ch.to_string(),
+                        style,
+                    });
+                }
             }
+            rows.push(runs);
         }
 
-        if focused && !screen.hide_cursor() {
+        let scroll_offset = screen.scrollback();
+        let cursor = if scroll_offset == 0 && !screen.hide_cursor() {
             let (cy, cx) = screen.cursor_position();
-            if cy < area.height && cx < area.width {
-                frame.set_cursor_position(Position::new(area.x + cx, area.y + cy));
-            }
+            Some((cy, cx))
+        } else {
+            None
+        };
+
+        TermFrame {
+            rows,
+            cursor,
+            scroll_offset,
         }
     }
 }
@@ -199,58 +320,83 @@ impl Drop for TerminalSession {
     }
 }
 
-fn default_shell() -> String {
-    env::var("SHELL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if cfg!(windows) {
-                "cmd.exe".into()
-            } else {
-                "/bin/sh".into()
+pub fn render_frame(term: &TermFrame, frame: &mut Frame, area: Rect, focused: bool) {
+    let buf = frame.buffer_mut();
+    for (row_idx, runs) in term.rows.iter().enumerate() {
+        if row_idx as u16 >= area.height {
+            break;
+        }
+        let y = area.y + row_idx as u16;
+        let mut col: u16 = 0;
+        for run in runs {
+            let style = run.style.to_ratatui();
+            for ch in run.text.chars() {
+                if col >= area.width {
+                    break;
+                }
+                let target = &mut buf[(area.x + col, y)];
+                let mut tmp = [0u8; 4];
+                target.set_symbol(ch.encode_utf8(&mut tmp));
+                target.set_style(style);
+                col += 1;
             }
-        })
-}
-
-fn cell_style(cell: &vt100::Cell) -> Style {
-    let mut fg = map_color(cell.fgcolor());
-    let mut bg = map_color(cell.bgcolor());
-    if cell.inverse() {
-        std::mem::swap(&mut fg, &mut bg);
+        }
     }
 
-    let mut style = Style::new();
-    if let Some(c) = fg {
-        style = style.fg(c);
-    }
-    if let Some(c) = bg {
-        style = style.bg(c);
-    }
-    if cell.bold() {
-        style = style.add_modifier(Modifier::BOLD);
-    }
-    if cell.italic() {
-        style = style.add_modifier(Modifier::ITALIC);
-    }
-    if cell.underline() {
-        style = style.add_modifier(Modifier::UNDERLINED);
-    }
-    style
-}
-
-fn map_color(color: vt100::Color) -> Option<Color> {
-    match color {
-        vt100::Color::Default => None,
-        vt100::Color::Idx(i) => Some(Color::Indexed(i)),
-        vt100::Color::Rgb(r, g, b) => Some(Color::Rgb(r, g, b)),
+    if focused
+        && let Some((cy, cx)) = term.cursor
+        && cy < area.height
+        && cx < area.width
+    {
+        frame.set_cursor_position(Position::new(area.x + cx, area.y + cy));
     }
 }
 
-fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
+pub fn url_at(term: &TermFrame, row: usize, col: usize) -> Option<String> {
+    let runs = term.rows.get(row)?;
+    let line: String = runs.iter().map(|r| r.text.as_str()).collect();
+    let chars: Vec<char> = line.chars().collect();
+    if col >= chars.len() || chars[col].is_whitespace() {
+        return None;
+    }
+
+    let mut start = col;
+    while start > 0 && !chars[start - 1].is_whitespace() {
+        start -= 1;
+    }
+    let mut end = col;
+    while end + 1 < chars.len() && !chars[end + 1].is_whitespace() {
+        end += 1;
+    }
+
+    let token: String = chars[start..=end].iter().collect();
+    let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | '.' | ';'));
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn format_idle_age(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86400)
+    }
+}
+
+pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
 
     let bytes = match key.code {
+        KeyCode::Enter if shift || alt => b"\x1b\r".to_vec(),
         KeyCode::Enter => vec![b'\r'],
         KeyCode::Backspace => vec![0x7f],
         KeyCode::Tab => vec![b'\t'],
@@ -286,4 +432,93 @@ fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
     };
 
     Some(bytes)
+}
+
+fn contains_attention_signal(chunk: &[u8]) -> bool {
+    if chunk.windows(4).any(|w| w == b"\x1b]9;" || w == b"\x1b]99")
+        || chunk.windows(6).any(|w| w == b"\x1b]777;")
+    {
+        return true;
+    }
+
+    // Walk bytes to distinguish a standalone BEL (0x07) from an OSC terminator (ESC ] ... 0x07).
+    let mut in_osc = false;
+    let mut i = 0;
+    while i < chunk.len() {
+        if in_osc {
+            if chunk[i] == 0x07 {
+                in_osc = false;
+            } else if chunk[i] == 0x1b && chunk.get(i + 1) == Some(&b'\\') {
+                in_osc = false;
+                i += 1;
+            }
+        } else if chunk[i] == 0x1b && chunk.get(i + 1) == Some(&b']') {
+            in_osc = true;
+            i += 1;
+        } else if chunk[i] == 0x07 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn send_os_notification(project: &str) {
+    let body = format!("{project} needs your attention");
+    thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let escaped = body.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!("display notification \"{escaped}\" with title \"paty\"");
+            let _ = std::process::Command::new("osascript")
+                .args(["-e", &script])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("notify-send")
+                .args(["paty", &body])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    });
+}
+
+fn default_shell() -> String {
+    env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "cmd.exe".into()
+            } else {
+                "/bin/sh".into()
+            }
+        })
+}
+
+fn extract_style(cell: &vt100::Cell) -> RunStyle {
+    let mut fg = map_color(cell.fgcolor());
+    let mut bg = map_color(cell.bgcolor());
+    if cell.inverse() {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    RunStyle {
+        fg,
+        bg,
+        bold: cell.bold(),
+        italic: cell.italic(),
+        underline: cell.underline(),
+    }
+}
+
+fn map_color(color: vt100::Color) -> TermColor {
+    match color {
+        vt100::Color::Default => TermColor::Default,
+        vt100::Color::Idx(i) => TermColor::Idx(i),
+        vt100::Color::Rgb(r, g, b) => TermColor::Rgb(r, g, b),
+    }
 }
