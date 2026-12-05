@@ -37,6 +37,10 @@ pub enum Request {
         title: String,
         rows: u16,
         cols: u16,
+        #[serde(default)]
+        pixel_width: u16,
+        #[serde(default)]
+        pixel_height: u16,
     },
     Close {
         id: u32,
@@ -56,6 +60,10 @@ pub enum Request {
         id: u32,
         rows: u16,
         cols: u16,
+        #[serde(default)]
+        pixel_width: u16,
+        #[serde(default)]
+        pixel_height: u16,
     },
     Scroll {
         id: u32,
@@ -221,7 +229,9 @@ fn process_request(
             title,
             rows,
             cols,
-        } => match TerminalSession::spawn(&path, title, rows, cols) {
+            pixel_width,
+            pixel_height,
+        } => match TerminalSession::spawn(&path, title, rows, cols, pixel_width, pixel_height) {
             Ok(term) => {
                 let id = st.next_id;
                 st.next_id += 1;
@@ -255,9 +265,15 @@ fn process_request(
             }
             Response::Ok
         }
-        Request::Resize { id, rows, cols } => {
+        Request::Resize {
+            id,
+            rows,
+            cols,
+            pixel_width,
+            pixel_height,
+        } => {
             if let Some(s) = st.sessions.get_mut(&id) {
-                s.term.resize(rows, cols);
+                s.term.resize(rows, cols, pixel_width, pixel_height);
             }
             Response::Ok
         }
@@ -402,11 +418,14 @@ impl DaemonClient {
         rows: u16,
         cols: u16,
     ) -> Result<u32, String> {
+        let (pixel_width, pixel_height) = pane_pixels(rows, cols);
         match self.call(Request::New {
             path: path.to_path_buf(),
             title,
             rows,
             cols,
+            pixel_width,
+            pixel_height,
         }) {
             Ok(Response::Opened(id)) => Ok(id),
             Ok(Response::Err(e)) => Err(e),
@@ -444,7 +463,14 @@ impl DaemonClient {
     }
 
     pub fn resize(&mut self, id: u32, rows: u16, cols: u16) {
-        let _ = self.call(Request::Resize { id, rows, cols });
+        let (pixel_width, pixel_height) = pane_pixels(rows, cols);
+        let _ = self.call(Request::Resize {
+            id,
+            rows,
+            cols,
+            pixel_width,
+            pixel_height,
+        });
     }
 
     pub fn scroll(&mut self, id: u32, delta: isize, col: u16, row: u16) {
@@ -487,4 +513,18 @@ impl DaemonClient {
     pub fn shutdown(&mut self) {
         let _ = self.call(Request::Shutdown);
     }
+}
+
+fn pane_pixels(rows: u16, cols: u16) -> (u16, u16) {
+    if let Ok(ws) = crossterm::terminal::window_size()
+        && ws.columns > 0
+        && ws.rows > 0
+        && ws.width > 0
+        && ws.height > 0
+    {
+        let pw = ((ws.width as u32 * cols as u32) / ws.columns as u32).min(u16::MAX as u32) as u16;
+        let ph = ((ws.height as u32 * rows as u32) / ws.rows as u32).min(u16::MAX as u32) as u16;
+        return (pw, ph);
+    }
+    (cols.saturating_mul(9), rows.saturating_mul(19))
 }

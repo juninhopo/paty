@@ -8,6 +8,7 @@ use ratatui::layout::Rect;
 
 use crate::ai_stats::AiStats;
 use crate::ask::AskBox;
+use crate::browser::{self, BrowserView};
 use crate::copy_mode::CopyMode;
 use crate::daemon::{DaemonClient, SessionSummary};
 use crate::git::{self, FileDiff, GitCache};
@@ -29,6 +30,7 @@ const SIDEBAR_DEFAULT: u16 = 34;
 pub enum Focus {
     Sidebar,
     Terminal,
+    Browser,
     Ask,
 }
 
@@ -37,12 +39,14 @@ pub enum SidebarRow {
     ProjectHome(usize),
     Project(usize),
     Terminal { project_idx: usize, term_id: u32 },
+    Browser { project_idx: usize, browser_id: u32 },
 }
 
 #[derive(Default)]
 pub struct LayoutHit {
     pub sidebar_area: Rect,
     pub main_area: Rect,
+    pub browser_inner: Option<Rect>,
     pub panes: Vec<(Rect, Rect, u32)>,
     pub rows: Vec<(u16, u16, SidebarRow)>,
 }
@@ -126,6 +130,9 @@ pub struct App {
     pub selected: usize,
     pub selected_home: bool,
     pub selected_term_id: Option<u32>,
+    pub selected_browser_id: Option<u32>,
+    pub browsers: Vec<BrowserView>,
+    pub next_browser_id: u32,
     pub metrics: Metrics,
     pub ai: AiStats,
     pub git: GitCache,
@@ -150,6 +157,7 @@ pub struct App {
     pub ask_rendered: Vec<Vec<char>>,
     pub dictation: Option<Dictation>,
     pub copy_mode: Option<CopyMode>,
+    pub browser_fallback: Option<String>,
     pub log: EventLog,
     pub log_view_scroll: Option<u16>,
     pub last_removed: Option<(usize, Project)>,
@@ -167,6 +175,9 @@ impl App {
             selected: 0,
             selected_home: false,
             selected_term_id: None,
+            selected_browser_id: None,
+            browsers: Vec::new(),
+            next_browser_id: 1,
             metrics: Metrics::new(),
             ai: AiStats::new(),
             git: GitCache::new(),
@@ -193,6 +204,7 @@ impl App {
             ask_rendered: Vec::new(),
             dictation: None,
             copy_mode: None,
+            browser_fallback: None,
             log: EventLog::new(),
             log_view_scroll: None,
             last_removed: None,
@@ -225,6 +237,29 @@ impl App {
                     Err(err) => self.notify_warn(err),
                 }
             }
+        }
+        let mut browser_clips = Vec::new();
+        let mut browser_errs = Vec::new();
+        for b in &mut self.browsers {
+            if let Some(clip) = b.poll() {
+                browser_clips.push(clip);
+            }
+            if let Some(err) = b.error.take() {
+                browser_errs.push((b.id, err));
+            }
+        }
+        for clip in browser_clips {
+            let _ = CopyMode::copy_text(&clip);
+        }
+        for (id, err) in browser_errs {
+            self.browsers.retain(|b| b.id != id);
+            if self.selected_browser_id == Some(id) {
+                self.selected_browser_id = None;
+                if self.focus == Focus::Browser {
+                    self.focus = Focus::Sidebar;
+                }
+            }
+            self.notify_warn(err);
         }
         self.refresh_sessions();
     }
@@ -316,6 +351,18 @@ impl App {
         list
     }
 
+    pub fn browsers_for_project(&self, path: &Path) -> Vec<&BrowserView> {
+        self.browsers
+            .iter()
+            .filter(|b| browser::has_path_match(b, path))
+            .collect()
+    }
+
+    pub fn active_browser(&self) -> Option<&BrowserView> {
+        let id = self.selected_browser_id?;
+        self.browsers.iter().find(|b| b.id == id)
+    }
+
     pub fn sidebar_rows(&self) -> Vec<SidebarRow> {
         let mut rows = Vec::new();
         for (idx, project) in self.projects.iter().enumerate() {
@@ -326,6 +373,12 @@ impl App {
                     rows.push(SidebarRow::Terminal {
                         project_idx: idx,
                         term_id: s.id,
+                    });
+                }
+                for b in self.browsers_for_project(&project.path) {
+                    rows.push(SidebarRow::Browser {
+                        project_idx: idx,
+                        browser_id: b.id,
                     });
                 }
             }
@@ -339,6 +392,11 @@ impl App {
         }
         if self.selected_home {
             Some(SidebarRow::ProjectHome(self.selected))
+        } else if let Some(id) = self.selected_browser_id {
+            Some(SidebarRow::Browser {
+                project_idx: self.selected,
+                browser_id: id,
+            })
         } else if let Some(id) = self.selected_term_id {
             Some(SidebarRow::Terminal {
                 project_idx: self.selected,
@@ -355,12 +413,14 @@ impl App {
                 self.selected = idx;
                 self.selected_home = true;
                 self.selected_term_id = None;
+                self.selected_browser_id = None;
                 self.sync_home_ask();
             }
             SidebarRow::Project(idx) => {
                 self.selected = idx;
                 self.selected_home = false;
                 self.selected_term_id = None;
+                self.selected_browser_id = None;
             }
             SidebarRow::Terminal {
                 project_idx,
@@ -369,6 +429,16 @@ impl App {
                 self.selected = project_idx;
                 self.selected_home = false;
                 self.selected_term_id = Some(term_id);
+                self.selected_browser_id = None;
+            }
+            SidebarRow::Browser {
+                project_idx,
+                browser_id,
+            } => {
+                self.selected = project_idx;
+                self.selected_home = false;
+                self.selected_term_id = None;
+                self.selected_browser_id = Some(browser_id);
             }
         }
     }
@@ -427,6 +497,14 @@ impl App {
             self.focus = Focus::Ask;
             return;
         }
+        if let Some(bid) = self.selected_browser_id {
+            if let Some(b) = self.browsers.iter().find(|b| b.id == bid) {
+                b.set_visible(true);
+                b.set_focused(true);
+            }
+            self.focus = Focus::Browser;
+            return;
+        }
         if let Some(id) = self.active_terminal_id() {
             let (rows, cols) = self.pane_sizes.get(&id).copied().unwrap_or(self.default_pane_size);
             self.daemon.resize(id, rows, cols);
@@ -467,6 +545,19 @@ impl App {
     }
 
     pub fn close_selected_terminal(&mut self) {
+        if let Some(bid) = self.selected_browser_id.take() {
+            if let Some(pos) = self.browsers.iter().position(|b| b.id == bid) {
+                let removed = self.browsers.remove(pos);
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stdout(),
+                    removed.kitty_delete_seq().as_bytes(),
+                );
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                self.focus = Focus::Sidebar;
+                self.notify_info("browser closed");
+            }
+            return;
+        }
         let Some(id) = self.active_terminal_id() else {
             self.toast = Some(Toast::warn("no open terminal here"));
             return;
@@ -578,7 +669,10 @@ impl App {
     pub fn swap_focus(&mut self) {
         match self.focus {
             Focus::Sidebar => self.open_or_focus_terminal(),
-            Focus::Terminal | Focus::Ask => {
+            Focus::Terminal | Focus::Ask | Focus::Browser => {
+                if let Some(b) = self.active_browser() {
+                    b.set_focused(false);
+                }
                 self.sidebar_visible = true;
                 self.focus = Focus::Sidebar;
             }
@@ -819,6 +913,61 @@ impl App {
         self.notify_info("dictation inserted");
     }
 
+    pub fn open_browser_prompt(&mut self) {
+        self.open_palette();
+        if let Some(palette) = &mut self.palette {
+            palette.start_prompt(PromptKind::OpenBrowser, "Browser URL", "https://".into());
+        }
+    }
+
+    pub fn launch_browser_url(&mut self, raw: &str) {
+        let url = normalize_url(raw);
+        if url.is_empty() {
+            self.notify_warn("URL cannot be empty");
+            return;
+        }
+        if browser::is_available() {
+            self.browser_fallback = None;
+            let host = browser::short_host(&url);
+            let Some(project_path) = self.selected_project().map(|p| p.path.clone()) else {
+                self.notify_warn("no project selected");
+                return;
+            };
+            let id = self.next_browser_id;
+            self.next_browser_id += 1;
+            let (rows, cols) = self.default_pane_size;
+            match BrowserView::spawn(id, project_path.clone(), url, host.clone(), cols, rows) {
+                Ok(view) => {
+                    self.browsers.push(view);
+                    self.collapsed.remove(&project_path);
+                    self.selected_home = false;
+                    self.selected_term_id = None;
+                    self.selected_browser_id = Some(id);
+                    self.focus = Focus::Browser;
+                    self.notify_info(format!("opening {host}"));
+                }
+                Err(e) => self.notify_warn(format!("terminal-browser failed: {e}")),
+            }
+        } else {
+            self.browser_fallback = Some(url);
+        }
+    }
+
+    pub fn install_terminal_browser_and_open(&mut self, url: &str) {
+        self.browser_fallback = None;
+        let host = url_short_host(url);
+        let escaped = url.replace('\'', "'\\''");
+        self.selected_home = false;
+        self.new_terminal_in_selected_project();
+        if let Some(id) = self.active_terminal_id() {
+            let cmd = format!(
+                "curl -fsSL https://terminal-browser.sh/install | bash && terminal-browser open '{escaped}'\r"
+            );
+            self.daemon.input(id, cmd.into_bytes());
+            self.notify_info(format!("installing terminal-browser and opening {host}"));
+        }
+    }
+
     pub fn enter_ask_copy_mode(&mut self) {
         if self.ask_rendered.is_empty() {
             self.notify_warn("nothing to copy in Ask");
@@ -966,6 +1115,21 @@ impl App {
             self.focus = Focus::Ask;
             return;
         }
+        if let Some(inner) = self.hit.browser_inner
+            && inner.contains(pos)
+            && let Some(b) = self.active_browser()
+        {
+            b.set_focused(true);
+            b.send_mouse(
+                "down",
+                "left",
+                crossterm::event::KeyModifiers::NONE,
+                col - inner.x,
+                row - inner.y,
+            );
+            self.focus = Focus::Browser;
+            return;
+        }
         if let Some((outer, inner, id)) = self
             .hit
             .panes
@@ -1020,6 +1184,19 @@ impl App {
             return;
         }
         let pos = ratatui::layout::Position::new(col, row);
+        if let Some(inner) = self.hit.browser_inner
+            && inner.contains(pos)
+            && let Some(b) = self.active_browser()
+        {
+            b.send_mouse(
+                "move",
+                "left",
+                crossterm::event::KeyModifiers::NONE,
+                col - inner.x,
+                row - inner.y,
+            );
+            return;
+        }
         if let Some((_, inner, id)) = self
             .hit
             .panes
@@ -1038,6 +1215,19 @@ impl App {
             return;
         }
         let pos = ratatui::layout::Position::new(col, row);
+        if let Some(inner) = self.hit.browser_inner
+            && inner.contains(pos)
+            && let Some(b) = self.active_browser()
+        {
+            b.send_mouse(
+                "up",
+                "left",
+                crossterm::event::KeyModifiers::NONE,
+                col - inner.x,
+                row - inner.y,
+            );
+            return;
+        }
         if let Some((_, inner, id)) = self
             .hit
             .panes
@@ -1081,7 +1271,13 @@ impl App {
             }
             return;
         }
-        if self.palette.is_some() || self.show_keys {
+        if self.palette.is_some()
+            || self.show_keys
+            || self.issue_modal.is_some()
+            || self.agent_modal.is_some()
+            || self.browser_fallback.is_some()
+            || self.dictation.is_some()
+        {
             return;
         }
         let pos = ratatui::layout::Position::new(col, row);
@@ -1091,6 +1287,17 @@ impl App {
             } else {
                 self.select_next();
             }
+        } else if let Some(inner) = self.hit.browser_inner
+            && inner.contains(pos)
+            && let Some(b) = self.active_browser()
+        {
+            b.send_mouse(
+                if up { "wheel_up" } else { "wheel_down" },
+                "none",
+                crossterm::event::KeyModifiers::NONE,
+                col - inner.x,
+                row - inner.y,
+            );
         } else if let Some((_, inner, id)) = self
             .hit
             .panes
@@ -1113,7 +1320,7 @@ impl App {
             Some(SidebarRow::Project(_) | SidebarRow::ProjectHome(_)) => {
                 self.run_command(CommandId::RenameProject);
             }
-            None => {
+            Some(SidebarRow::Browser { .. }) | None => {
                 self.palette = None;
             }
         }
@@ -1219,6 +1426,11 @@ impl App {
             CommandId::OpenAsk => {
                 self.palette = None;
                 self.open_ask();
+            }
+            CommandId::OpenBrowser => {
+                if let Some(palette) = &mut self.palette {
+                    palette.start_prompt(PromptKind::OpenBrowser, "Browser URL", "https://".into());
+                }
             }
             CommandId::SearchSkills => {
                 self.palette = None;
@@ -1408,6 +1620,9 @@ impl App {
                     Err(err) => self.toast = Some(Toast::warn(err)),
                 }
             }
+            PromptKind::OpenBrowser => {
+                self.launch_browser_url(&value);
+            }
             PromptKind::RenameTerminal => {
                 let trimmed = value.trim();
                 if trimmed.is_empty() {
@@ -1427,6 +1642,27 @@ impl App {
             }
         }
     }
+}
+
+fn normalize_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "https://" || trimmed == "http://" {
+        return String::new();
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.starts_with("localhost") || trimmed.starts_with("127.") {
+        format!("http://{trimmed}")
+    } else {
+        format!("https://{trimmed}")
+    }
+}
+
+fn url_short_host(url: &str) -> String {
+    let stripped = url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    stripped.split('/').next().unwrap_or(stripped).to_string()
 }
 
 fn open_url_in_browser(url: &str) {

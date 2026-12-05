@@ -23,6 +23,7 @@ pub enum CommandId {
     NewPersonalIssue,
     ConfigureIssuesRepo,
     OpenAsk,
+    OpenBrowser,
     SearchSkills,
     SwitchAgent,
     LaunchAgent,
@@ -111,7 +112,7 @@ const ISSUE_COMMANDS: &[SubCommand] = &[
     SubCommand {
         id: CommandId::OpenIssues,
         label: "Personal issues",
-        shortcut: "i",
+        shortcut: "I",
     },
     SubCommand {
         id: CommandId::NewPersonalIssue,
@@ -298,6 +299,14 @@ pub const GROUPS: &[CommandGroup] = &[
         kind: GroupKind::SubMenu(AGENT_COMMANDS),
     },
     CommandGroup {
+        name: "Browser",
+        kind: GroupKind::Direct {
+            id: CommandId::OpenBrowser,
+            description: "open url...",
+            shortcut: "o",
+        },
+    },
+    CommandGroup {
         name: "Git",
         kind: GroupKind::SubMenu(GIT_COMMANDS),
     },
@@ -345,6 +354,7 @@ pub enum PromptKind {
     RenameProject,
     RenameTerminal,
     NewWorktree,
+    OpenBrowser,
 }
 
 pub enum PaletteMode {

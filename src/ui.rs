@@ -30,6 +30,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     app.hit.rows.clear();
     app.hit.panes.clear();
+    app.hit.browser_inner = None;
 
     let main_area = if app.sidebar_visible {
         let width = app.sidebar_width.min(body.width.saturating_sub(20));
@@ -55,6 +56,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_dictation(frame, frame.area(), dict);
     } else if let Some(palette) = &app.palette {
         draw_palette(frame, frame.area(), app, palette);
+    } else if let Some(url) = &app.browser_fallback {
+        draw_browser_fallback(frame, frame.area(), url);
     } else if let Some(agent) = &app.agent_modal {
         draw_agent_modal(frame, frame.area(), agent);
     } else if let Some(modal) = &app.issue_modal {
@@ -143,6 +146,8 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
         let color = project.color();
         let display_path = project.display_path();
         let proj_sessions = app.sessions_for_project(&project.path);
+        let proj_browsers = app.browsers_for_project(&project.path);
+        let has_children = !proj_sessions.is_empty() || !proj_browsers.is_empty();
         let is_collapsed = app.collapsed.contains(&project.path);
         let caret = if is_collapsed { "▸" } else { "▾" };
         let git_info = app.git.get(&project.path);
@@ -235,7 +240,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
             lines.push(Line::from(spans));
         }
 
-        if !is_collapsed && proj_sessions.is_empty() {
+        if !is_collapsed && !has_children {
             if proj_selected {
                 let path_text = format!("    {ICON_TERM}  {display_path}");
                 let path_pad = " ".repeat(row_width.saturating_sub(path_text.chars().count() + 1));
@@ -281,6 +286,33 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
                 raw_rows.push((t_start, t_end, term_row));
                 if term_selected {
                     selected_span = Some((t_start, t_end));
+                }
+            }
+            for b in proj_browsers {
+                let b_row = SidebarRow::Browser {
+                    project_idx: idx,
+                    browser_id: b.id,
+                };
+                let b_selected = current == Some(b_row);
+                let b_start = lines.len() as u16;
+                let bg = if b_selected { SELECT_BG } else { Color::Reset };
+                let max_t = row_width.saturating_sub(9);
+                let title = truncate_chars(&b.title, max_t);
+                let pad = " ".repeat(row_width.saturating_sub(8 + title.chars().count()));
+                let mut spans = Vec::new();
+                if b_selected {
+                    spans.push(Span::styled("▌", Style::new().fg(color).bg(bg)));
+                    spans.push(Span::styled("    🌐 ", Style::new().fg(CYAN).bg(bg)));
+                } else {
+                    spans.push(Span::styled("     🌐 ", Style::new().fg(CYAN).bg(bg)));
+                }
+                spans.push(Span::styled(title, Style::new().fg(Color::White).bg(bg)));
+                spans.push(Span::styled(pad, Style::new().bg(bg)));
+                lines.push(Line::from(spans));
+                let b_end = lines.len() as u16;
+                raw_rows.push((b_start, b_end, b_row));
+                if b_selected {
+                    selected_span = Some((b_start, b_end));
                 }
             }
         }
@@ -355,10 +387,61 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
         ),
         Span::styled(PILL_RIGHT, Style::new().fg(title_color)),
     ];
-    if app.split_panes {
+    if app.split_panes && app.selected_browser_id.is_none() {
         pill_spans.push(Span::styled("  panes", Style::new().fg(TEXT_DIM)));
     }
     frame.render_widget(Paragraph::new(Line::from(pill_spans)), tab_bar);
+
+    if let Some(bid) = app.selected_browser_id {
+        let is_focused = app.focus == Focus::Browser;
+        let border_color = if is_focused { ACCENT } else { BORDER_DIM };
+        let b_title = app
+            .browsers
+            .iter()
+            .find(|b| b.id == bid)
+            .map(|b| b.title.clone())
+            .unwrap_or_else(|| "Browser".into());
+        let has_frame = app
+            .browsers
+            .iter()
+            .find(|b| b.id == bid)
+            .is_some_and(|b| b.latest_frame.is_some());
+
+        let mut block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(border_color))
+            .title(Line::from(vec![
+                Span::styled(" 🌐 ", Style::new().fg(CYAN)),
+                Span::styled(
+                    format!("{b_title} "),
+                    Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        if is_focused {
+            block = block.title_top(
+                Line::from(Span::styled(" Ctrl+A sidebar ", Style::new().fg(TEXT_DIM)))
+                    .right_aligned(),
+            );
+        }
+        let inner = block.inner(panes_area);
+        frame.render_widget(block, panes_area);
+        app.hit.browser_inner = Some(inner);
+        app.default_pane_size = (inner.height, inner.width);
+
+        if let Some(b) = app.browsers.iter_mut().find(|b| b.id == bid) {
+            b.sync_size(inner.width, inner.height);
+        }
+        if !has_frame {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    " Loading terminal-browser...",
+                    Style::new().fg(TEXT_DIM),
+                )),
+                inner,
+            );
+        }
+        return;
+    }
 
     let visible_ids = app.visible_terminal_ids();
     if visible_ids.is_empty() {
@@ -1156,6 +1239,55 @@ fn draw_palette(frame: &mut Frame, root: Rect, app: &App, palette: &Palette) {
     }
 }
 
+fn draw_browser_fallback(frame: &mut Frame, root: Rect, url: &str) {
+    let width = 76.min(root.width.saturating_sub(4));
+    let height = 11.min(root.height.saturating_sub(4));
+    let area = Rect {
+        x: root.x + (root.width.saturating_sub(width)) / 2,
+        y: root.y + (root.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, area);
+
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Span::styled(
+            " Browser ",
+            Style::new().fg(OK_COLOR).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("  {url}"),
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  terminal-browser is not on PATH (github.com/zenbu-labs/terminal-browser)",
+            Style::new().fg(TEXT_DIM),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  i", Style::new().fg(OK_COLOR).add_modifier(Modifier::BOLD)),
+            Span::styled(" install   ", Style::new().fg(TEXT_DIM)),
+            Span::styled("o", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(" OS browser   ", Style::new().fg(TEXT_DIM)),
+            Span::styled("y", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(" copy URL   ", Style::new().fg(TEXT_DIM)),
+            Span::styled("r", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(" retry   ", Style::new().fg(TEXT_DIM)),
+            Span::styled("<ESC>", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(" close", Style::new().fg(TEXT_DIM)),
+        ]),
+    ];
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
 fn draw_agent_modal(frame: &mut Frame, root: Rect, modal: &crate::app::AgentModal) {
     use crate::app::AgentModal;
 
@@ -1385,7 +1517,7 @@ fn draw_dictation(frame: &mut Frame, root: Rect, dict: &crate::voice::Dictation)
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
         .title(Span::styled(
-            " Dictate (Parakeet EN) ",
+            " Dictate (Parakeet v3 · PT/EN) ",
             Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
         ))
         .title_top(
@@ -1866,9 +1998,9 @@ fn draw_keys(frame: &mut Frame, root: Rect) {
         ("x", "Close selected terminal"),
         ("d / u", "Remove project / undo remove"),
         ("D", "Show git diff panel"),
-        ("i", "Open personal issues"),
+        ("I", "Open personal issues"),
         ("a", "Open Ask assistant box"),
-        ("v", "Dictate (speech to text)"),
+        ("v / Ctrl+Space", "Dictate PT/EN (works anywhere)"),
         ("S", "Search local agent skills"),
         ("L", "Open internal event log"),
         ("Ctrl+A / Ctrl+H/L", "Swap focus (sidebar ↔ terminal)"),
@@ -2008,6 +2140,8 @@ fn terminal_status_line(
     selected: Option<(Color, Color)>,
 ) -> Line<'static> {
     let bg = selected.map(|(_, b)| b).unwrap_or(Color::Reset);
+    let is_browser = session.title.starts_with("🌐 ");
+    let raw_title = session.title.strip_prefix("🌐 ").unwrap_or(&session.title);
     let (mark, mark_color) = if session.needs_attention {
         ("!", WARN_COLOR)
     } else if session.busy {
@@ -2015,10 +2149,14 @@ fn terminal_status_line(
     } else {
         ("✓", TEXT_DIM)
     };
-    let age = format!("{} ", term::format_idle_age(session.idle_secs));
+    let age = if is_browser {
+        String::new()
+    } else {
+        format!("{} ", term::format_idle_age(session.idle_secs))
+    };
     let prefix_len = if selected.is_some() { 6 } else { 7 };
     let max_title = row_width.saturating_sub(prefix_len + age.chars().count() + 1);
-    let title = truncate_chars(&session.title, max_title);
+    let title = truncate_chars(raw_title, max_title);
 
     let used = prefix_len + title.chars().count() + age.chars().count();
     let pad = " ".repeat(row_width.saturating_sub(used));
@@ -2030,11 +2168,18 @@ fn terminal_status_line(
     } else {
         spans.push(Span::styled("    ", Style::new().bg(bg)));
     }
-    spans.push(Span::styled(
-        format!("{mark} "),
-        Style::new().fg(mark_color).bg(bg).add_modifier(Modifier::BOLD),
-    ));
-    spans.push(Span::styled(format!("{ICON_TERM} "), Style::new().fg(TEXT_DIM).bg(bg)));
+    if is_browser {
+        spans.push(Span::styled("  🌐 ", Style::new().fg(CYAN).bg(bg)));
+    } else {
+        spans.push(Span::styled(
+            format!("{mark} "),
+            Style::new().fg(mark_color).bg(bg).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!("{ICON_TERM} "),
+            Style::new().fg(TEXT_DIM).bg(bg),
+        ));
+    }
     spans.push(Span::styled(title, Style::new().fg(Color::White).bg(bg)));
     spans.push(Span::styled(pad, Style::new().bg(bg)));
     spans.push(Span::styled(age, Style::new().fg(TEXT_DIM).bg(bg)));

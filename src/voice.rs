@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
-use transcribe_cpp::{Model, RunOptions, SessionOptions, StreamOptions};
+use transcribe_cpp::{Model, RunOptions, SessionOptions};
 
-const MODEL_FILE: &str = "parakeet-unified-en-0.6b-Q8_0.gguf";
-const MODEL_URL: &str = "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/7e948f21b7bdbac698d3318db9d350f1096f3b6c/parakeet-unified-en-0.6b-Q8_0.gguf";
+const MODEL_FILE: &str = "parakeet-tdt-0.6b-v3-Q8_0.gguf";
+const MODEL_URL: &str = "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/main/parakeet-tdt-0.6b-v3-Q8_0.gguf";
+const MODEL_BYTES_ESTIMATE: u64 = 685_000_000;
 const TARGET_RATE: u32 = 16_000;
-const BATCH_SAMPLES: usize = 3_200; // 200ms at 16kHz
 
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 
@@ -41,7 +41,6 @@ pub enum DictateTarget {
 pub enum DictateEvent {
     Status(String),
     Level(f32),
-    Words(String),
     Done(String),
     Error(String),
 }
@@ -95,7 +94,6 @@ impl Dictation {
             match ev {
                 DictateEvent::Status(s) => self.status = s,
                 DictateEvent::Level(l) => self.level = l,
-                DictateEvent::Words(w) => self.words = w,
                 DictateEvent::Done(text) => self.finished = Some(Ok(text)),
                 DictateEvent::Error(err) => self.finished = Some(Err(err)),
             }
@@ -127,28 +125,34 @@ fn ensure_model(stop: &AtomicBool, tx: &Sender<DictateEvent>) -> Result<PathBuf,
         return Ok(dst);
     }
 
-    let _ = tx.send(DictateEvent::Status(
-        "Downloading parakeet-unified-en-0.6b-Q8_0.gguf (~650 MB)...".into(),
-    ));
-
-    if DOWNLOADING.load(Ordering::SeqCst) {
-        while DOWNLOADING.load(Ordering::SeqCst) {
-            if stop.load(Ordering::Relaxed) {
-                return Err("cancelled".into());
-            }
-            thread::sleep(Duration::from_millis(150));
-        }
-        if dst.is_file() {
-            return Ok(dst);
-        }
-    }
-
     if !DOWNLOADING.swap(true, Ordering::SeqCst) {
-        let res = download_model_file();
-        DOWNLOADING.store(false, Ordering::SeqCst);
-        res?;
+        thread::spawn(|| {
+            let _ = download_model_file();
+            DOWNLOADING.store(false, Ordering::SeqCst);
+        });
     }
-    Ok(dst)
+
+    let tmp = dst.with_extension("gguf.part");
+    while DOWNLOADING.load(Ordering::SeqCst) {
+        if stop.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let downloaded = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        let pct = ((downloaded as f64 / MODEL_BYTES_ESTIMATE as f64) * 100.0).clamp(0.0, 99.0) as u8;
+        let filled = (pct as usize * 20) / 100;
+        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
+        let mb = downloaded / (1024 * 1024);
+        let _ = tx.send(DictateEvent::Status(format!(
+            "Downloading PT/EN model [{bar}] {pct}% ({mb} MB)"
+        )));
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    if dst.is_file() {
+        Ok(dst)
+    } else {
+        Err("failed to download speech model from Hugging Face".into())
+    }
 }
 
 fn download_model_file() -> Result<(), String> {
@@ -183,7 +187,7 @@ fn run_dictation(stop: Arc<AtomicBool>, tx: &Sender<DictateEvent>) -> Result<(),
         return Ok(());
     }
 
-    let _ = tx.send(DictateEvent::Status("Loading speech model...".into()));
+    let _ = tx.send(DictateEvent::Status("Loading Parakeet v3 (PT/EN)...".into()));
     transcribe_cpp::disable_logging();
     let model = Model::load(&path)
         .map_err(|e| format!("failed to load model {}: {e}", path.display()))?;
@@ -196,37 +200,23 @@ fn run_dictation(stop: Arc<AtomicBool>, tx: &Sender<DictateEvent>) -> Result<(),
             ..SessionOptions::default()
         })
         .map_err(|e| format!("speech session failed: {e}"))?;
-    let mut stream = session
-        .stream(&RunOptions::default(), &StreamOptions::default())
-        .map_err(|e| format!("speech stream failed: {e}"))?;
 
     let (audio_tx, audio_rx) = mpsc::channel::<Vec<f32>>();
     let mic = open_microphone(audio_tx)?;
-    let _ = tx.send(DictateEvent::Status("Listening — press Enter to insert".into()));
+    let _ = tx.send(DictateEvent::Status("Listening (PT/EN) — press Enter to transcribe".into()));
 
-    let mut batch: Vec<f32> = Vec::new();
-    let mut loudest: f32 = 0.0;
+    let mut all_samples: Vec<f32> = Vec::new();
     let mut last_level = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
         match audio_rx.recv_timeout(Duration::from_millis(40)) {
             Ok(samples) => {
                 let rms = rms_level(&samples);
-                loudest = loudest.max(rms);
                 if last_level.elapsed() >= Duration::from_millis(75) {
                     let _ = tx.send(DictateEvent::Level(rms));
                     last_level = Instant::now();
                 }
-                batch.extend(samples);
-                if batch.len() >= BATCH_SAMPLES {
-                    let update = stream
-                        .feed(&batch)
-                        .map_err(|e| format!("speech decode failed: {e}"))?;
-                    if update.committed_changed || update.tentative_changed {
-                        let _ = tx.send(DictateEvent::Words(stream.text().display()));
-                    }
-                    batch.clear();
-                }
+                all_samples.extend(samples);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -235,16 +225,19 @@ fn run_dictation(stop: Arc<AtomicBool>, tx: &Sender<DictateEvent>) -> Result<(),
 
     drop(mic);
     for samples in audio_rx.try_iter() {
-        batch.extend(samples);
+        all_samples.extend(samples);
     }
-    if !batch.is_empty() {
-        let _ = stream.feed(&batch);
-    }
-    stream
-        .finalize()
-        .map_err(|e| format!("speech finalize failed: {e}"))?;
 
-    let text = stream.text().full.trim().to_string();
+    if all_samples.len() < 1_600 {
+        return Err("recording too short".into());
+    }
+
+    let _ = tx.send(DictateEvent::Status("Transcribing...".into()));
+    let result = session
+        .run(&all_samples, &RunOptions::default())
+        .map_err(|e| format!("transcription failed: {e}"))?;
+
+    let text = result.text.trim().to_string();
     if text.is_empty() {
         return Err("no speech detected".into());
     }

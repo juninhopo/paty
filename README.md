@@ -50,11 +50,15 @@ out of the box.
 - **Project Home & Ask assistant:** click or select the project header
   (`● name`) or press `a` to open its Project Home with a docked `Ask`
   assistant and persistent per-project history (`~/.config/paty/ask/`).
-- **Personal issues (paty exclusive):** press `i` to choose or create a private
-  GitHub repository from inside paty and file, comment on, open, and close
-  personal issues from any folder.
-- **Local Speech-to-Text dictation:** press `v` (or `Ctrl+V` in Ask) to dictate
-  using the local `parakeet-unified-en-0.6b-Q8_0.gguf` model downloaded
+- **Personal issues (paty exclusive):** press `I` (`Shift+I`) to choose or
+  create a private GitHub repository from inside paty and file, comment on,
+  open, and close personal issues from any folder.
+- **Embedded Browser:** press `o` (or `Browser` in the palette) to open any URL
+  natively inside paty using `terminal-browser`'s `PIXEL_EMBED` protocol
+  (with 1-key install and OS-browser fallback).
+- **Local Speech-to-Text dictation (PT/EN):** press `Ctrl+Space` from anywhere
+  (or `v` in sidebar / `Ctrl+V` in Ask) to dictate in Portuguese or English
+  using the local `parakeet-tdt-0.6b-v3-Q8_0.gguf` model downloaded
   automatically in the background to `~/.config/paty/models/`.
 - **Agent & Skills:** press `S` (or `Agent → Search skills...`) to search local
   skills across `~/.claude/skills`, `~/.config/opencode/skills`, and project
@@ -97,9 +101,10 @@ out of the box.
 | `x` | Close selected terminal |
 | `d` / `u` | Remove project from sidebar / undo remove |
 | `D` | Open two-pane git diff viewer |
-| `i` | Open personal issues |
+| `I` (`Shift+I`) | Open personal issues |
+| `o` | Open URL in embedded browser (`terminal-browser`) |
 | `a` | Open Project Home / Ask assistant |
-| `v` / `Ctrl+V` | Dictate (speech to text) into terminal / Ask |
+| `Ctrl+Space` / `v` | Dictate PT/EN (speech to text) from anywhere |
 | `S` | Search local agent skills |
 | `L` | Open internal event log |
 | `Ctrl+G` / `Alt+V` (in terminal or Ask) | Enter Vim Copy Mode (`hjkl`, `w/e/b/E`, `Ctrl+U/D/B/F`, `v/V`, `y`, `o`) |

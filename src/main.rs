@@ -1,6 +1,7 @@
 mod ai_stats;
 mod app;
 mod ask;
+mod browser;
 mod copy_mode;
 mod daemon;
 mod git;
@@ -109,11 +110,16 @@ fn main() -> io::Result<()> {
         let mut projects = store::load();
         let idx = store::add_folder(&mut projects, &PathBuf::from(&target))?;
         let project = &projects[idx];
-        let title = title_arg.unwrap_or_else(|| project.name.clone());
+        let title = title_arg
+            .clone()
+            .unwrap_or_else(|| project.name.clone());
         let mut client = daemon::DaemonClient::connect_or_spawn()?;
         let id = client
             .new_terminal(&project.path, title.clone(), 36, 120)
             .map_err(io::Error::other)?;
+        if let Some(custom) = title_arg {
+            let _ = client.rename(id, custom);
+        }
         if !cmd_parts.is_empty() {
             let line = format!("{}\r", cmd_parts.join(" "));
             client.input(id, line.into_bytes());
@@ -164,15 +170,24 @@ fn main() -> io::Result<()> {
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
+    let mut last_graphics_panes: Vec<u32> = Vec::new();
+    let mut last_browser_id: Option<u32> = None;
+
     loop {
         app.tick();
         terminal.draw(|frame| ui::draw(frame, app))?;
+        flush_kitty_graphics(app, &mut last_graphics_panes, &mut last_browser_id);
 
         if app.should_quit {
+            clear_kitty_graphics();
             return Ok(());
         }
 
-        let poll_ms = if app.sessions.is_empty() { 200 } else { 16 };
+        let poll_ms = if app.sessions.is_empty() && app.browsers.is_empty() {
+            200
+        } else {
+            16
+        };
         if !event::poll(Duration::from_millis(poll_ms))? {
             continue;
         }
@@ -189,6 +204,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                     handle_copy_mode_key(app, key);
                 } else if app.palette.is_some() {
                     handle_palette_key(app, key);
+                } else if app.browser_fallback.is_some() {
+                    handle_browser_fallback_key(app, key);
                 } else if app.agent_modal.is_some() {
                     handle_agent_key(app, key);
                 } else if app.issue_modal.is_some() {
@@ -203,6 +220,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                     }
                 } else if app.focus == Focus::Ask {
                     handle_ask_key(app, key);
+                } else if app.focus == Focus::Browser {
+                    handle_browser_key(app, key);
                 } else if app.focus == Focus::Terminal {
                     handle_terminal_key(app, key);
                 } else {
@@ -215,6 +234,11 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                     && let Some(ask) = &mut app.ask_box
                 {
                     ask.input.push_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                } else if app.focus == Focus::Browser
+                    && app.palette.is_none()
+                    && let Some(b) = app.active_browser()
+                {
+                    b.send_paste(text);
                 } else if app.focus == Focus::Terminal
                     && app.palette.is_none()
                     && app.copy_mode.is_none()
@@ -248,6 +272,132 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     }
 }
 
+fn flush_kitty_graphics(
+    app: &mut App,
+    last_panes: &mut Vec<u32>,
+    last_browser: &mut Option<u32>,
+) {
+    use std::io::Write;
+
+    let overlay_open = app.palette.is_some()
+        || app.browser_fallback.is_some()
+        || app.agent_modal.is_some()
+        || app.issue_modal.is_some()
+        || app.diff_view.is_some()
+        || app.log_view_scroll.is_some()
+        || app.dictation.is_some()
+        || app.show_keys
+        || app.selected_home;
+
+    let current_browser = if overlay_open {
+        None
+    } else {
+        app.selected_browser_id
+    };
+
+    if *last_browser != current_browser {
+        if let Some(prev_id) = *last_browser {
+            if let Some(b) = app.browsers.iter_mut().find(|b| b.id == prev_id) {
+                b.set_visible(false);
+                b.displayed_gen = None;
+            }
+            clear_kitty_graphics();
+        }
+        if let Some(next_id) = current_browser
+            && let Some(b) = app.browsers.iter_mut().find(|b| b.id == next_id)
+        {
+            b.set_visible(true);
+            b.displayed_gen = None;
+        }
+        *last_browser = current_browser;
+    }
+
+    if let Some(bid) = current_browser
+        && let Some(inner) = app.hit.browser_inner
+        && let Some(b) = app.browsers.iter_mut().find(|b| b.id == bid)
+        && let Some((frame_gen, seq)) = b.kitty_display_seq(inner.x, inner.y)
+        && Some(frame_gen) != b.displayed_gen
+    {
+        let mut out = io::stdout();
+        let _ = out.write_all(seq.as_bytes());
+        let _ = out.flush();
+        b.displayed_gen = Some(frame_gen);
+    }
+
+    let current_panes: Vec<u32> = app.hit.panes.iter().map(|(_, _, id)| *id).collect();
+    if overlay_open || *last_panes != current_panes {
+        if !last_panes.is_empty() {
+            clear_kitty_graphics();
+        }
+        *last_panes = if overlay_open {
+            Vec::new()
+        } else {
+            current_panes
+        };
+    }
+    if overlay_open {
+        return;
+    }
+
+    let mut out = io::stdout();
+    let mut wrote = false;
+    for &(_, inner, id) in &app.hit.panes {
+        if let Some(frame) = app.frames.get_mut(&id)
+            && !frame.graphics.is_empty()
+        {
+            let chunks = std::mem::take(&mut frame.graphics);
+            let _ = write!(out, "\x1b[s");
+            for chunk in chunks {
+                let y = inner.y.saturating_add(chunk.row).saturating_add(1);
+                let x = inner.x.saturating_add(chunk.col).saturating_add(1);
+                let _ = write!(out, "\x1b[{y};{x}H");
+                let _ = out.write_all(&chunk.data);
+            }
+            let _ = write!(out, "\x1b[u");
+            wrote = true;
+        }
+    }
+    if wrote {
+        let _ = out.flush();
+    }
+}
+
+fn handle_browser_key(app: &mut App, key: KeyEvent) {
+    if is_cmd_k(key) {
+        app.open_palette();
+        return;
+    }
+    if is_dictate_key(key) {
+        app.start_dictation(voice::DictateTarget::Terminal);
+        return;
+    }
+    match (key.code, key.modifiers) {
+        (KeyCode::Char('a' | 'h'), m) if m.contains(KeyModifiers::CONTROL) => {
+            app.swap_focus();
+        }
+        (KeyCode::Char('q'), m) if m.contains(KeyModifiers::CONTROL) => {
+            app.sidebar_visible = !app.sidebar_visible;
+        }
+        _ => {
+            if let Some(b) = app.active_browser() {
+                b.send_key(key);
+            }
+        }
+    }
+}
+
+fn clear_kitty_graphics() {
+    use std::io::Write;
+    let mut out = io::stdout();
+    let _ = out.write_all(b"\x1b_Ga=d,d=A\x1b\\");
+    let _ = out.flush();
+}
+
+fn is_dictate_key(key: KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char(' ' | '\0') | KeyCode::Null)
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
 fn is_cmd_k(key: KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char('k' | 'K')) && key.modifiers.contains(KeyModifiers::SUPER)
 }
@@ -255,6 +405,10 @@ fn is_cmd_k(key: KeyEvent) -> bool {
 fn handle_terminal_key(app: &mut App, key: KeyEvent) {
     if is_cmd_k(key) {
         app.open_palette();
+        return;
+    }
+    if is_dictate_key(key) {
+        app.start_dictation(voice::DictateTarget::Terminal);
         return;
     }
     match (key.code, key.modifiers) {
@@ -305,6 +459,10 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
         app.open_palette();
         return;
     }
+    if is_dictate_key(key) {
+        app.start_dictation(voice::DictateTarget::Terminal);
+        return;
+    }
     match (key.code, key.modifiers) {
         (KeyCode::Char('q'), m) if m.contains(KeyModifiers::CONTROL) => {
             app.sidebar_visible = !app.sidebar_visible;
@@ -324,7 +482,9 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Char('x'), _) => app.close_selected_terminal(),
         (KeyCode::Char('D'), _) => app.open_diff(),
         (KeyCode::Char('d'), m) if m.contains(KeyModifiers::SHIFT) => app.open_diff(),
-        (KeyCode::Char('i'), _) => app.open_personal_issues(),
+        (KeyCode::Char('I'), _) => app.open_personal_issues(),
+        (KeyCode::Char('i'), m) if m.contains(KeyModifiers::SHIFT) => app.open_personal_issues(),
+        (KeyCode::Char('o'), _) => app.open_browser_prompt(),
         (KeyCode::Char('a'), m) if !m.contains(KeyModifiers::CONTROL) => app.open_ask(),
         (KeyCode::Char('v'), m) if !m.contains(KeyModifiers::CONTROL) => {
             app.start_dictation(voice::DictateTarget::Terminal);
@@ -463,6 +623,33 @@ fn handle_copy_mode_key(app: &mut App, key: KeyEvent) {
                 Ok(n) => app.notify_info(format!("yanked {n} chars to clipboard")),
                 Err(e) => app.notify_warn(e),
             }
+        }
+        _ => {}
+    }
+}
+
+fn handle_browser_fallback_key(app: &mut App, key: KeyEvent) {
+    let Some(url) = app.browser_fallback.clone() else {
+        return;
+    };
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => app.browser_fallback = None,
+        KeyCode::Char('i') => {
+            app.install_terminal_browser_and_open(&url);
+        }
+        KeyCode::Char('o') | KeyCode::Enter => {
+            app.browser_fallback = None;
+            app.open_url(&url);
+        }
+        KeyCode::Char('y') => {
+            app.browser_fallback = None;
+            match copy_mode::CopyMode::copy_text(&url) {
+                Ok(_) => app.notify_info(format!("copied {url}")),
+                Err(e) => app.notify_warn(e),
+            }
+        }
+        KeyCode::Char('r') => {
+            app.launch_browser_url(&url);
         }
         _ => {}
     }
@@ -675,6 +862,10 @@ fn handle_dictation_key(app: &mut App, key: KeyEvent) {
 fn handle_ask_key(app: &mut App, key: KeyEvent) {
     if is_cmd_k(key) {
         app.open_palette();
+        return;
+    }
+    if is_dictate_key(key) {
+        app.start_dictation(voice::DictateTarget::Ask);
         return;
     }
     match (key.code, key.modifiers) {

@@ -68,16 +68,26 @@ pub struct StyledRun {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct GraphicChunk {
+    pub row: u16,
+    pub col: u16,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TermFrame {
     pub rows: Vec<Vec<StyledRun>>,
     pub cursor: Option<(u16, u16)>,
     pub scroll_offset: usize,
+    #[serde(default)]
+    pub graphics: Vec<GraphicChunk>,
 }
 
 pub struct TerminalSession {
     default_title: String,
     custom_title: Option<String>,
     parser: Arc<Mutex<vt100::Parser>>,
+    graphics: Arc<Mutex<Vec<GraphicChunk>>>,
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
@@ -88,24 +98,41 @@ pub struct TerminalSession {
 }
 
 impl TerminalSession {
-    pub fn spawn(cwd: &Path, title: String, rows: u16, cols: u16) -> io::Result<Self> {
+    pub fn spawn(
+        cwd: &Path,
+        title: String,
+        rows: u16,
+        cols: u16,
+        pixel_width: u16,
+        pixel_height: u16,
+    ) -> io::Result<Self> {
         let rows = rows.max(2);
         let cols = cols.max(10);
+        let pw = if pixel_width > 0 {
+            pixel_width
+        } else {
+            cols.saturating_mul(9)
+        };
+        let ph = if pixel_height > 0 {
+            pixel_height
+        } else {
+            rows.saturating_mul(19)
+        };
 
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
                 rows,
                 cols,
-                pixel_width: 0,
-                pixel_height: 0,
+                pixel_width: pw,
+                pixel_height: ph,
             })
             .map_err(io::Error::other)?;
 
         let shell = default_shell();
         let mut cmd = CommandBuilder::new(&shell);
         cmd.cwd(cwd);
-        cmd.env("TERM", "xterm-256color");
+        cmd.env("TERM", "xterm-ghostty");
         cmd.env("COLORTERM", "truecolor");
 
         let child = pair.slave.spawn_command(cmd).map_err(io::Error::other)?;
@@ -113,24 +140,43 @@ impl TerminalSession {
         let writer = pair.master.take_writer().map_err(io::Error::other)?;
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 5000)));
+        let graphics: Arc<Mutex<Vec<GraphicChunk>>> = Arc::new(Mutex::new(Vec::new()));
         let alive = Arc::new(AtomicBool::new(true));
         let attention = Arc::new(AtomicBool::new(false));
         let last_activity = Arc::new(Mutex::new(Instant::now()));
 
         let parser_bg = Arc::clone(&parser);
+        let graphics_bg = Arc::clone(&graphics);
         let alive_bg = Arc::clone(&alive);
         let attention_bg = Arc::clone(&attention);
         let activity_bg = Arc::clone(&last_activity);
         let notify_title = title.clone();
         thread::spawn(move || {
-            let mut buf = [0u8; 8192];
+            let mut buf = [0u8; 32768];
+            let mut apc_acc: Vec<u8> = Vec::new();
+            let mut apc_pos: (u16, u16) = (0, 0);
+            let mut in_apc = false;
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         let chunk = &buf[..n];
-                        if let Ok(mut p) = parser_bg.lock() {
-                            p.process(chunk);
+                        let extracted = process_with_kitty_apc(
+                            chunk,
+                            &parser_bg,
+                            &mut in_apc,
+                            &mut apc_acc,
+                            &mut apc_pos,
+                        );
+                        if !extracted.is_empty()
+                            && let Ok(mut g) = graphics_bg.lock()
+                        {
+                            for seq in extracted {
+                                if g.len() > 256 {
+                                    g.drain(0..128);
+                                }
+                                g.push(seq);
+                            }
                         }
                         if let Ok(mut ts) = activity_bg.lock() {
                             *ts = Instant::now();
@@ -155,6 +201,7 @@ impl TerminalSession {
             default_title: title,
             custom_title: None,
             parser,
+            graphics,
             writer,
             master: pair.master,
             child,
@@ -169,9 +216,13 @@ impl TerminalSession {
         if let Some(custom) = &self.custom_title {
             return custom.clone();
         }
+        let is_browser = self.default_title.starts_with("🌐 ");
         if let Ok(parser) = self.parser.lock() {
             let osc_title = parser.screen().title().trim();
             if !osc_title.is_empty() {
+                if is_browser && !osc_title.starts_with("🌐 ") {
+                    return format!("🌐 {osc_title}");
+                }
                 return osc_title.to_string();
             }
         }
@@ -299,18 +350,28 @@ impl TerminalSession {
             .unwrap_or(0)
     }
 
-    pub fn resize(&mut self, rows: u16, cols: u16) {
+    pub fn resize(&mut self, rows: u16, cols: u16, pixel_width: u16, pixel_height: u16) {
         let rows = rows.max(2);
         let cols = cols.max(10);
         if self.size == (rows, cols) {
             return;
         }
         self.size = (rows, cols);
+        let pw = if pixel_width > 0 {
+            pixel_width
+        } else {
+            cols.saturating_mul(9)
+        };
+        let ph = if pixel_height > 0 {
+            pixel_height
+        } else {
+            rows.saturating_mul(19)
+        };
         let _ = self.master.resize(PtySize {
             rows,
             cols,
-            pixel_width: 0,
-            pixel_height: 0,
+            pixel_width: pw,
+            pixel_height: ph,
         });
         if let Ok(mut p) = self.parser.lock() {
             p.set_size(rows, cols);
@@ -323,6 +384,7 @@ impl TerminalSession {
                 rows: Vec::new(),
                 cursor: None,
                 scroll_offset: 0,
+                graphics: Vec::new(),
             };
         };
         let screen = parser.screen();
@@ -363,10 +425,17 @@ impl TerminalSession {
             None
         };
 
+        let graphics = self
+            .graphics
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+
         TermFrame {
             rows,
             cursor,
             scroll_offset,
+            graphics,
         }
     }
 }
@@ -499,6 +568,69 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
     };
 
     Some(bytes)
+}
+
+/// Feeds non-APC bytes to `vt100::Parser` in order so each Kitty Graphics APC (`ESC _ G ... ESC \`)
+/// captures the exact `(row, col)` cursor position at the moment it was emitted.
+fn process_with_kitty_apc(
+    chunk: &[u8],
+    parser: &Arc<Mutex<vt100::Parser>>,
+    in_apc: &mut bool,
+    acc: &mut Vec<u8>,
+    apc_pos: &mut (u16, u16),
+) -> Vec<GraphicChunk> {
+    let mut out = Vec::new();
+    let mut text_start = 0usize;
+    let mut i = 0usize;
+
+    while i < chunk.len() {
+        if *in_apc {
+            acc.push(chunk[i]);
+            if acc.len() >= 2 && acc[acc.len() - 2] == 0x1b && acc[acc.len() - 1] == b'\\' {
+                if acc.starts_with(b"\x1b_G") {
+                    out.push(GraphicChunk {
+                        row: apc_pos.0,
+                        col: apc_pos.1,
+                        data: std::mem::take(acc),
+                    });
+                } else {
+                    acc.clear();
+                }
+                *in_apc = false;
+                text_start = i + 1;
+            } else if acc.len() > 4 * 1024 * 1024 {
+                acc.clear();
+                *in_apc = false;
+                text_start = i + 1;
+            }
+        } else if chunk[i] == 0x1b && chunk.get(i + 1) == Some(&b'_') {
+            if i > text_start
+                && let Ok(mut p) = parser.lock()
+            {
+                p.process(&chunk[text_start..i]);
+            }
+            *apc_pos = parser
+                .lock()
+                .ok()
+                .map(|p| p.screen().cursor_position())
+                .unwrap_or((0, 0));
+            *in_apc = true;
+            acc.clear();
+            acc.push(0x1b);
+            acc.push(b'_');
+            i += 1;
+        }
+        i += 1;
+    }
+
+    if !*in_apc
+        && text_start < chunk.len()
+        && let Ok(mut p) = parser.lock()
+    {
+        p.process(&chunk[text_start..]);
+    }
+
+    out
 }
 
 /// Returns `Some(optional_message)` when a terminal/agent requests attention via OSC 9/99/777 or BEL.
