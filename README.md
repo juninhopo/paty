@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/icon.png" alt="paty icon" width="128" height="128" />
+
 # ☾ paty
 
 **A terminal workspace for running coding agents across all your projects.**
