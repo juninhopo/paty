@@ -56,6 +56,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_dictation(frame, frame.area(), dict);
     } else if let Some(palette) = &app.palette {
         draw_palette(frame, frame.area(), app, palette);
+    } else if let Some(brief) = &app.brief_view {
+        draw_brief(frame, frame.area(), brief);
     } else if let Some(url) = &app.browser_fallback {
         draw_browser_fallback(frame, frame.area(), url);
     } else if let Some(agent) = &app.agent_modal {
@@ -1239,6 +1241,61 @@ fn draw_palette(frame: &mut Frame, root: Rect, app: &App, palette: &Palette) {
     }
 }
 
+fn draw_brief(frame: &mut Frame, root: Rect, brief: &crate::app::BriefView) {
+    let width = 92.min(root.width.saturating_sub(4));
+    let height = 26.min(root.height.saturating_sub(4));
+    let area = Rect {
+        x: root.x + (root.width.saturating_sub(width)) / 2,
+        y: root.y + (root.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, area);
+
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Span::styled(
+            format!(" {} ", brief.title),
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(
+            Line::from(Span::styled(
+                " j/k scroll · s Read aloud · y Copy · <ESC> Close ",
+                Style::new().fg(TEXT_DIM),
+            ))
+            .right_aligned(),
+        );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if brief.busy {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Summarizing open sessions...",
+                    Style::new().fg(CYAN).add_modifier(Modifier::ITALIC),
+                )),
+            ]),
+            inner,
+        );
+        return;
+    }
+
+    let lines: Vec<Line> = brief
+        .text
+        .lines()
+        .map(|l| Line::from(Span::styled(format!(" {l}"), Style::new().fg(Color::White))))
+        .collect();
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((brief.scroll, 0)),
+        inner,
+    );
+}
+
 fn draw_browser_fallback(frame: &mut Frame, root: Rect, url: &str) {
     let width = 76.min(root.width.saturating_sub(4));
     let height = 11.min(root.height.saturating_sub(4));
@@ -1995,9 +2052,9 @@ fn draw_keys(frame: &mut Frame, root: Rect) {
         ("n", "New terminal in project"),
         ("r", "Rename selected project / terminal"),
         ("p", "Toggle side-by-side panes"),
-        ("x", "Close selected terminal"),
+        ("x / Cmd+Shift+T", "Close terminal / revive closed"),
         ("d / u", "Remove project / undo remove"),
-        ("D", "Show git diff panel"),
+        ("D / B", "Git diff panel / Brief all sessions"),
         ("I", "Open personal issues"),
         ("a", "Open Ask assistant box"),
         ("v / Ctrl+Space", "Dictate PT/EN (works anywhere)"),

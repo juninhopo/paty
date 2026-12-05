@@ -3,9 +3,12 @@ use crate::input::VimInput;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CommandId {
     OpenTerminal,
+    ReviveTerminal,
     CopyMode,
     CloseTerminal,
     RenameTerminal,
+    BriefAll,
+    BriefCurrent,
     NewWorktree,
     AddProject,
     RenameProject,
@@ -28,6 +31,8 @@ pub enum CommandId {
     SwitchAgent,
     LaunchAgent,
     Dictate,
+    ReadAloud,
+    StopReading,
     ToggleSidebar,
     TogglePanes,
     GrowSidebar,
@@ -68,6 +73,11 @@ const TERMINAL_COMMANDS: &[SubCommand] = &[
         shortcut: "n",
     },
     SubCommand {
+        id: CommandId::ReviveTerminal,
+        label: "Revive closed",
+        shortcut: "Cmd+Shift+T",
+    },
+    SubCommand {
         id: CommandId::CopyMode,
         label: "Copy mode (Vim)",
         shortcut: "Alt+V",
@@ -75,12 +85,25 @@ const TERMINAL_COMMANDS: &[SubCommand] = &[
     SubCommand {
         id: CommandId::RenameTerminal,
         label: "Rename...",
-        shortcut: "",
+        shortcut: "r",
     },
     SubCommand {
         id: CommandId::CloseTerminal,
         label: "Close",
         shortcut: "x",
+    },
+];
+
+const BRIEF_COMMANDS: &[SubCommand] = &[
+    SubCommand {
+        id: CommandId::BriefAll,
+        label: "Every session",
+        shortcut: "B",
+    },
+    SubCommand {
+        id: CommandId::BriefCurrent,
+        label: "This session",
+        shortcut: "",
     },
 ];
 
@@ -195,11 +218,23 @@ const AGENT_COMMANDS: &[SubCommand] = &[
     },
 ];
 
-const VOICE_COMMANDS: &[SubCommand] = &[SubCommand {
-    id: CommandId::Dictate,
-    label: "Dictate (speech to text)",
-    shortcut: "v",
-}];
+const VOICE_COMMANDS: &[SubCommand] = &[
+    SubCommand {
+        id: CommandId::Dictate,
+        label: "Dictate (speech to text)",
+        shortcut: "Ctrl+Space",
+    },
+    SubCommand {
+        id: CommandId::ReadAloud,
+        label: "Read aloud",
+        shortcut: "",
+    },
+    SubCommand {
+        id: CommandId::StopReading,
+        label: "Stop reading",
+        shortcut: "",
+    },
+];
 
 const LAYOUT_COMMANDS: &[SubCommand] = &[
     SubCommand {
@@ -305,6 +340,10 @@ pub const GROUPS: &[CommandGroup] = &[
             description: "open url...",
             shortcut: "o",
         },
+    },
+    CommandGroup {
+        name: "Brief",
+        kind: GroupKind::SubMenu(BRIEF_COMMANDS),
     },
     CommandGroup {
         name: "Git",

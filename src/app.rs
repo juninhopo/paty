@@ -20,7 +20,7 @@ use crate::skills::{self, AgentOption, SkillEntry};
 use crate::store::{self, Project};
 use crate::term::{self, TermFrame};
 use crate::toast::Toast;
-use crate::voice::{DictateTarget, Dictation};
+use crate::voice::{DictateTarget, Dictation, Speaker};
 
 const SIDEBAR_MIN: u16 = 22;
 const SIDEBAR_MAX: u16 = 64;
@@ -82,6 +82,45 @@ impl DiffView {
         self.current_file()
             .map(|f| f.lines.len().saturating_sub(1) as u16)
             .unwrap_or(0)
+    }
+}
+
+pub struct BriefView {
+    pub title: String,
+    pub text: String,
+    pub scroll: u16,
+    pub busy: bool,
+    rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+}
+
+impl BriefView {
+    pub fn start(title: String, prompt: String) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = run_brief_cli(&prompt);
+            let _ = tx.send(res);
+        });
+        Self {
+            title,
+            text: String::new(),
+            scroll: 0,
+            busy: true,
+            rx: Some(rx),
+        }
+    }
+
+    pub fn poll(&mut self) {
+        let Some(rx) = &self.rx else {
+            return;
+        };
+        if let Ok(res) = rx.try_recv() {
+            self.busy = false;
+            self.rx = None;
+            match res {
+                Ok(t) => self.text = t,
+                Err(e) => self.text = format!("Error: {e}"),
+            }
+        }
     }
 }
 
@@ -156,8 +195,11 @@ pub struct App {
     pub ask_box: Option<AskBox>,
     pub ask_rendered: Vec<Vec<char>>,
     pub dictation: Option<Dictation>,
+    pub speaker: Speaker,
     pub copy_mode: Option<CopyMode>,
     pub browser_fallback: Option<String>,
+    pub brief_view: Option<BriefView>,
+    pub closed_history: Vec<(PathBuf, String)>,
     pub log: EventLog,
     pub log_view_scroll: Option<u16>,
     pub last_removed: Option<(usize, Project)>,
@@ -203,8 +245,11 @@ impl App {
             ask_box: None,
             ask_rendered: Vec::new(),
             dictation: None,
+            speaker: Speaker::new(),
             copy_mode: None,
             browser_fallback: None,
+            brief_view: None,
+            closed_history: Vec::new(),
             log: EventLog::new(),
             log_view_scroll: None,
             last_removed: None,
@@ -226,6 +271,9 @@ impl App {
         }
         if let Some(ask) = &mut self.ask_box {
             ask.poll();
+        }
+        if let Some(brief) = &mut self.brief_view {
+            brief.poll();
         }
         if let Some(dict) = &mut self.dictation {
             dict.poll();
@@ -562,17 +610,121 @@ impl App {
             self.toast = Some(Toast::warn("no open terminal here"));
             return;
         };
+        let saved = self
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| (s.path.clone(), s.title.clone()));
         match self.daemon.close(id) {
             Ok(()) => {
+                if let Some(entry) = saved {
+                    self.closed_history.push(entry);
+                    if self.closed_history.len() > 20 {
+                        self.closed_history.remove(0);
+                    }
+                }
                 self.selected_term_id = None;
                 self.focus = Focus::Sidebar;
-                self.toast = Some(Toast::info("terminal closed"));
+                self.notify_info("terminal closed (Cmd+Shift+T to revive)");
                 self.refresh_sessions();
             }
             Err(err) => {
-                self.toast = Some(Toast::warn(err));
+                self.notify_warn(err);
             }
         }
+    }
+
+    pub fn revive_last_terminal(&mut self) {
+        let Some((path, title)) = self.closed_history.pop() else {
+            self.notify_warn("no closed terminal to revive");
+            return;
+        };
+        let (rows, cols) = self.default_pane_size;
+        match self.daemon.new_terminal(&path, title.clone(), rows, cols) {
+            Ok(id) => {
+                let _ = self.daemon.rename(id, title.clone());
+                if let Some(idx) = self.projects.iter().position(|p| p.path == path) {
+                    self.selected = idx;
+                }
+                self.collapsed.remove(&path);
+                self.selected_home = false;
+                self.selected_browser_id = None;
+                self.selected_term_id = Some(id);
+                self.focus = Focus::Terminal;
+                self.refresh_sessions();
+                self.notify_info(format!("revived {title}"));
+            }
+            Err(err) => self.notify_warn(format!("revive failed: {err}")),
+        }
+    }
+
+    pub fn open_brief(&mut self, all_sessions: bool) {
+        let targets: Vec<SessionSummary> = if all_sessions {
+            self.sessions.clone()
+        } else if let Some(s) = self.active_session().cloned() {
+            vec![s]
+        } else {
+            Vec::new()
+        };
+
+        if targets.is_empty() {
+            self.notify_warn("no open sessions to brief");
+            return;
+        }
+
+        let mut context = String::from(
+            "Summarize the current status of these terminal/agent sessions concisely.\n\
+             Group by project, highlight which ones need user attention (!), what each one is doing, \
+             and the recommended next step. Keep it short and plain text.\n\n",
+        );
+
+        for s in &targets {
+            let proj_name = self
+                .projects
+                .iter()
+                .find(|p| p.path == s.path)
+                .map(|p| p.name.as_str())
+                .unwrap_or("project");
+            let state = if s.needs_attention {
+                "NEEDS ATTENTION (!)"
+            } else if s.busy {
+                "busy"
+            } else {
+                "idle"
+            };
+            context.push_str(&format!(
+                "=== Project: {proj_name} | Terminal: {} | State: {state} ({}) ===\n",
+                s.title,
+                term::format_idle_age(s.idle_secs)
+            ));
+            if let Some(frame) = self.daemon.snapshot(s.id) {
+                let text_lines: Vec<String> = frame
+                    .rows
+                    .iter()
+                    .map(|runs| {
+                        runs.iter()
+                            .map(|r| r.text.as_str())
+                            .collect::<String>()
+                            .trim_end()
+                            .to_string()
+                    })
+                    .filter(|l| !l.trim().is_empty())
+                    .collect();
+                let start = text_lines.len().saturating_sub(25);
+                for line in &text_lines[start..] {
+                    context.push_str(line);
+                    context.push('\n');
+                }
+            }
+            context.push('\n');
+        }
+
+        let title = if all_sessions {
+            format!("Brief · {} sessions", targets.len())
+        } else {
+            format!("Brief · {}", targets[0].title)
+        };
+        self.brief_view = Some(BriefView::start(title, context));
     }
 
     pub fn send_key_to_terminal(&mut self, key: KeyEvent) {
@@ -885,6 +1037,63 @@ impl App {
         self.log_view_scroll = Some(end);
     }
 
+    pub fn read_aloud_current(&mut self) {
+        if self.speaker.is_speaking() {
+            self.speaker.stop();
+            self.notify_info("stopped reading");
+            return;
+        }
+        let text = if let Some(brief) = &self.brief_view
+            && !brief.text.is_empty()
+        {
+            Some(brief.text.clone())
+        } else if let Some(reply) = self
+            .ask_box
+            .as_ref()
+            .and_then(|a| a.turns.iter().rev().find(|t| t.role == "assistant"))
+            .map(|t| t.text.clone())
+            && self.selected_home
+        {
+            Some(reply)
+        } else if let Some(id) = self.active_terminal_id()
+            && let Some(frame) = self.frames.get(&id)
+        {
+            let lines: Vec<String> = frame
+                .rows
+                .iter()
+                .map(|runs| {
+                    runs.iter()
+                        .map(|r| r.text.as_str())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            let start = lines.len().saturating_sub(15);
+            let joined = lines[start..].join("\n");
+            if joined.is_empty() { None } else { Some(joined) }
+        } else {
+            self.ask_box
+                .as_ref()
+                .and_then(|a| a.turns.iter().rev().find(|t| t.role == "assistant"))
+                .map(|t| t.text.clone())
+        };
+
+        match text {
+            Some(content) => match self.speaker.speak(&content) {
+                Ok(()) => self.notify_info("reading aloud..."),
+                Err(e) => self.notify_warn(e),
+            },
+            None => self.notify_warn("nothing to read aloud"),
+        }
+    }
+
+    pub fn stop_reading(&mut self) {
+        self.speaker.stop();
+        self.notify_info("stopped reading");
+    }
+
     pub fn start_dictation(&mut self, target: DictateTarget) {
         self.log.info("started dictation");
         self.dictation = Some(Dictation::start(target));
@@ -1105,6 +1314,7 @@ impl App {
             || self.diff_view.is_some()
             || self.issue_modal.is_some()
             || self.agent_modal.is_some()
+            || self.brief_view.is_some()
             || self.log_view_scroll.is_some()
         {
             return;
@@ -1262,6 +1472,14 @@ impl App {
             }
             return;
         }
+        if let Some(brief) = &mut self.brief_view {
+            if up {
+                brief.scroll = brief.scroll.saturating_sub(2);
+            } else {
+                brief.scroll = brief.scroll.saturating_add(2);
+            }
+            return;
+        }
         if let Some(diff) = &mut self.diff_view {
             if up {
                 diff.scroll = diff.scroll.saturating_sub(3);
@@ -1335,6 +1553,18 @@ impl App {
             CommandId::OpenTerminal => {
                 self.palette = None;
                 self.new_terminal_in_selected_project();
+            }
+            CommandId::ReviveTerminal => {
+                self.palette = None;
+                self.revive_last_terminal();
+            }
+            CommandId::BriefAll => {
+                self.palette = None;
+                self.open_brief(true);
+            }
+            CommandId::BriefCurrent => {
+                self.palette = None;
+                self.open_brief(false);
             }
             CommandId::CopyMode => {
                 self.palette = None;
@@ -1452,6 +1682,14 @@ impl App {
                     DictateTarget::Terminal
                 };
                 self.start_dictation(target);
+            }
+            CommandId::ReadAloud => {
+                self.palette = None;
+                self.read_aloud_current();
+            }
+            CommandId::StopReading => {
+                self.palette = None;
+                self.stop_reading();
             }
             CommandId::AddProject => {
                 if let Some(palette) = &mut self.palette {
@@ -1642,6 +1880,28 @@ impl App {
             }
         }
     }
+}
+
+fn run_brief_cli(prompt: &str) -> Result<String, String> {
+    if let Ok(out) = Command::new("claude")
+        .args(["-p", prompt, "--output-format", "text"])
+        .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !text.is_empty() {
+            return Ok(text);
+        }
+    }
+    if let Ok(out) = Command::new("opencode").args(["run", prompt]).output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !text.is_empty() {
+            return Ok(text);
+        }
+    }
+    Err("could not generate brief (install `claude` or `opencode`)".into())
 }
 
 fn normalize_url(raw: &str) -> String {

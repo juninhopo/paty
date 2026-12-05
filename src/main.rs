@@ -204,6 +204,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                     handle_copy_mode_key(app, key);
                 } else if app.palette.is_some() {
                     handle_palette_key(app, key);
+                } else if app.brief_view.is_some() {
+                    handle_brief_key(app, key);
                 } else if app.browser_fallback.is_some() {
                     handle_browser_fallback_key(app, key);
                 } else if app.agent_modal.is_some() {
@@ -280,6 +282,7 @@ fn flush_kitty_graphics(
     use std::io::Write;
 
     let overlay_open = app.palette.is_some()
+        || app.brief_view.is_some()
         || app.browser_fallback.is_some()
         || app.agent_modal.is_some()
         || app.issue_modal.is_some()
@@ -398,6 +401,12 @@ fn is_dictate_key(key: KeyEvent) -> bool {
         && key.modifiers.contains(KeyModifiers::CONTROL)
 }
 
+fn is_revive_key(key: KeyEvent) -> bool {
+    let super_shift = KeyModifiers::SUPER | KeyModifiers::SHIFT;
+    matches!(key.code, KeyCode::Char('t' | 'T')) && key.modifiers.contains(super_shift)
+        || (key.code == KeyCode::Char('T') && key.modifiers.contains(KeyModifiers::SUPER))
+}
+
 fn is_cmd_k(key: KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char('k' | 'K')) && key.modifiers.contains(KeyModifiers::SUPER)
 }
@@ -405,6 +414,10 @@ fn is_cmd_k(key: KeyEvent) -> bool {
 fn handle_terminal_key(app: &mut App, key: KeyEvent) {
     if is_cmd_k(key) {
         app.open_palette();
+        return;
+    }
+    if is_revive_key(key) {
+        app.revive_last_terminal();
         return;
     }
     if is_dictate_key(key) {
@@ -459,6 +472,10 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
         app.open_palette();
         return;
     }
+    if is_revive_key(key) {
+        app.revive_last_terminal();
+        return;
+    }
     if is_dictate_key(key) {
         app.start_dictation(voice::DictateTarget::Terminal);
         return;
@@ -482,6 +499,8 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Char('x'), _) => app.close_selected_terminal(),
         (KeyCode::Char('D'), _) => app.open_diff(),
         (KeyCode::Char('d'), m) if m.contains(KeyModifiers::SHIFT) => app.open_diff(),
+        (KeyCode::Char('B'), _) => app.open_brief(true),
+        (KeyCode::Char('b'), m) if m.contains(KeyModifiers::SHIFT) => app.open_brief(true),
         (KeyCode::Char('I'), _) => app.open_personal_issues(),
         (KeyCode::Char('i'), m) if m.contains(KeyModifiers::SHIFT) => app.open_personal_issues(),
         (KeyCode::Char('o'), _) => app.open_browser_prompt(),
@@ -602,6 +621,18 @@ fn handle_copy_mode_key(app: &mut App, key: KeyEvent) {
                 cm.toggle_visual_char();
             }
         }
+        KeyCode::Char('s') => {
+            let text = cm.selected_text();
+            app.copy_mode = None;
+            if app.speaker.is_speaking() {
+                app.stop_reading();
+            } else {
+                match app.speaker.speak(&text) {
+                    Ok(()) => app.notify_info("reading selection..."),
+                    Err(e) => app.notify_warn(e),
+                }
+            }
+        }
         KeyCode::Char('o') => {
             let term_id = cm.term_id;
             let url = cm.url_under_cursor();
@@ -622,6 +653,34 @@ fn handle_copy_mode_key(app: &mut App, key: KeyEvent) {
             match res {
                 Ok(n) => app.notify_info(format!("yanked {n} chars to clipboard")),
                 Err(e) => app.notify_warn(e),
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_brief_key(app: &mut App, key: KeyEvent) {
+    let Some(brief) = &mut app.brief_view else {
+        return;
+    };
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q' | 'B') => app.brief_view = None,
+        KeyCode::Down | KeyCode::Char('j') => brief.scroll = brief.scroll.saturating_add(1),
+        KeyCode::Char('n') if ctrl => brief.scroll = brief.scroll.saturating_add(2),
+        KeyCode::Up | KeyCode::Char('k') => brief.scroll = brief.scroll.saturating_sub(1),
+        KeyCode::Char('p') if ctrl => brief.scroll = brief.scroll.saturating_sub(2),
+        KeyCode::PageDown => brief.scroll = brief.scroll.saturating_add(12),
+        KeyCode::PageUp => brief.scroll = brief.scroll.saturating_sub(12),
+        KeyCode::Char('g') => brief.scroll = 0,
+        KeyCode::Char('s') => app.read_aloud_current(),
+        KeyCode::Char('y') => {
+            let text = brief.text.clone();
+            if !text.is_empty() {
+                match copy_mode::CopyMode::copy_text(&text) {
+                    Ok(n) => app.notify_info(format!("copied brief ({n} chars)")),
+                    Err(e) => app.notify_warn(e),
+                }
             }
         }
         _ => {}
@@ -893,6 +952,9 @@ fn handle_ask_key(app: &mut App, key: KeyEvent) {
         }
         (KeyCode::Char('y'), m) if m.contains(KeyModifiers::CONTROL) => {
             app.yank_last_ask_reply();
+        }
+        (KeyCode::Char('r'), m) if m.contains(KeyModifiers::CONTROL) => {
+            app.read_aloud_current();
         }
         (KeyCode::Char('l'), m) if m.contains(KeyModifiers::CONTROL) => {
             if let Some(ask) = &mut app.ask_box {

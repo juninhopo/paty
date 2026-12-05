@@ -292,7 +292,7 @@ impl CopyMode {
         }
     }
 
-    fn selected_text(&self) -> String {
+    pub fn selected_text(&self) -> String {
         match self.visual {
             VisualMode::None => self.lines[self.row]
                 .iter()

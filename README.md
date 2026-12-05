@@ -98,17 +98,17 @@ out of the box.
 | `n` | New terminal in selected project |
 | `r` | Rename selected project or terminal |
 | `p` | Toggle side-by-side panes |
-| `x` | Close selected terminal |
+| `x` / `Cmd+Shift+T` | Close selected terminal / revive last closed |
 | `d` / `u` | Remove project from sidebar / undo remove |
-| `D` | Open two-pane git diff viewer |
+| `D` / `B` | Open two-pane git diff viewer / Brief all sessions |
 | `I` (`Shift+I`) | Open personal issues |
 | `o` | Open URL in embedded browser (`terminal-browser`) |
 | `a` | Open Project Home / Ask assistant |
 | `Ctrl+Space` / `v` | Dictate PT/EN (speech to text) from anywhere |
 | `S` | Search local agent skills |
 | `L` | Open internal event log |
-| `Ctrl+G` / `Alt+V` (in terminal or Ask) | Enter Vim Copy Mode (`hjkl`, `w/e/b/E`, `Ctrl+U/D/B/F`, `v/V`, `y`, `o`) |
-| `Ctrl+Y` (in Ask) | Yank last assistant reply to clipboard |
+| `Ctrl+G` / `Alt+V` (in terminal or Ask) | Enter Vim Copy Mode (`hjkl`, `w/e/b/E`, `Ctrl+U/D/B/F`, `v/V`, `y`, `o`, `s`) |
+| `Ctrl+Y` / `Ctrl+R` (in Ask) | Yank last reply / read last reply aloud |
 | `Ctrl+C` (in Ask) | Cancel in-flight assistant request |
 | `Shift+Enter` / `Alt+Enter` (in Ask) | Insert newline (bracketed paste supported) |
 | `Cmd+Backspace` / `Alt+Backspace` | Clear line / delete previous word |

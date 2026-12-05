@@ -38,6 +38,156 @@ pub enum DictateTarget {
     Ask,
 }
 
+pub struct Speaker {
+    child: Option<std::process::Child>,
+}
+
+impl Speaker {
+    pub fn new() -> Self {
+        Self { child: None }
+    }
+
+    pub fn is_speaking(&mut self) -> bool {
+        if let Some(child) = &mut self.child {
+            match child.try_wait() {
+                Ok(None) => return true,
+                _ => self.child = None,
+            }
+        }
+        false
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    pub fn speak(&mut self, raw: &str) -> Result<(), String> {
+        self.stop();
+        let text = clean_for_speech(raw);
+        if text.is_empty() {
+            return Err("nothing to read aloud".into());
+        }
+
+        let is_pt = looks_portuguese(&text);
+
+        #[cfg(target_os = "macos")]
+        let child = {
+            let mut cmd = Command::new("say");
+            if is_pt && let Some(voice) = detect_macos_pt_voice() {
+                cmd.args(["-v", &voice]);
+            }
+            cmd.arg(&text)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("say failed: {e}"))?
+        };
+
+        #[cfg(target_os = "linux")]
+        let child = {
+            let mut cmd = Command::new("espeak-ng");
+            if is_pt {
+                cmd.args(["-v", "pt-br"]);
+            }
+            cmd.arg(&text)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .or_else(|_| {
+                    Command::new("spd-say")
+                        .arg(&text)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                })
+                .map_err(|e| format!("no TTS command found (install espeak-ng): {e}"))?
+        };
+
+        #[cfg(target_os = "windows")]
+        let child = return Err("read aloud is not supported on Windows yet".into());
+
+        self.child = Some(child);
+        Ok(())
+    }
+}
+
+impl Drop for Speaker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn looks_portuguese(text: &str) -> bool {
+    let pt_chars = text
+        .chars()
+        .filter(|c| matches!(c, 'ã' | 'õ' | 'ç' | 'á' | 'é' | 'í' | 'ó' | 'ú' | 'â' | 'ê' | 'ô' | 'Ã' | 'Õ' | 'Ç'))
+        .count();
+    if pt_chars >= 2 {
+        return true;
+    }
+    let low = text.to_ascii_lowercase();
+    let pt_words = [
+        " não ", " nao ", " para ", " você ", " voce ", " está ", " esta ", " com ", " uma ",
+        " que ", " isso ", " agora ", " aqui ", " pode ", " fazer ", " projeto ", " erro ",
+    ];
+    let hits = pt_words.iter().filter(|w| low.contains(*w)).count();
+    hits >= 2
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_pt_voice() -> Option<String> {
+    let out = Command::new("say").args(["-v", "?"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut fallback: Option<String> = None;
+    for line in stdout.lines() {
+        if !line.contains("pt_BR") {
+            continue;
+        }
+        let name = line.split("pt_BR").next()?.trim().to_string();
+        if name.eq_ignore_ascii_case("Luciana") {
+            return Some(name);
+        }
+        if fallback.is_none() && !name.is_empty() {
+            fallback = Some(name);
+        }
+    }
+    fallback
+}
+
+fn clean_for_speech(raw: &str) -> String {
+    let mut out = String::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            continue;
+        }
+        let cleaned = trimmed
+            .trim_start_matches(['#', '-', '*', '>', ' '])
+            .replace("**", "")
+            .replace("__", "")
+            .replace('`', "");
+        if !cleaned.is_empty() {
+            if !out.is_empty() {
+                out.push_str(". ");
+            }
+            out.push_str(&cleaned);
+        }
+        if out.len() > 4000 {
+            break;
+        }
+    }
+    out
+}
+
 pub enum DictateEvent {
     Status(String),
     Level(f32),
