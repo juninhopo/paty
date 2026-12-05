@@ -1,29 +1,85 @@
-# paty
+<div align="center">
 
-A terminal workspace for running coding agents across many projects: a sidebar
-of your projects, the terminals of each one, and what the agent in each terminal
-is doing.
+# ☾ paty
 
-Written from scratch in Rust.
+**A terminal workspace for running coding agents across all your projects.**
+
+One screen for every project, its terminals, its git state, an embedded browser,
+voice dictation, personal issues, and a built-in assistant — written from scratch in Rust.
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-a68ae0.svg)](LICENSE)
+[![Built with Rust](https://img.shields.io/badge/rust-2024-e0af68.svg)](https://www.rust-lang.org/)
 
 ![paty workspace](docs/screenshot-main.png)
 
-<details>
-<summary>More screenshots — Command Palette &amp; Project Home / Ask</summary>
+</div>
 
-### Command Palette (`Cmd+K` / `m`)
+---
+
+## Why paty?
+
+- **Plain folders work out of the box.** A project does not have to be a single git repo — multi-repo workspace folders work natively alongside git repos and worktrees.
+- **Persistent background daemon.** Quitting with `q` detaches without killing running shells or coding agents; reopening `paty` reattaches immediately.
+- **Zero-friction project management.** Run `paty .` in any folder, reorder projects and terminals directly in the sidebar (`Shift+↑/↓`), and undo accidental removals (`u`).
+- **Vim everywhere.** Navigate the sidebar, scroll terminals, edit prompts (`INS`/`NOR`), and enter **Vim Copy Mode** (`Ctrl+G`) in any terminal or `Ask` chat to select, yank, open URLs, or read text aloud without touching the mouse.
+- **100% local & private.** Projects, config, Ask history, voice models, and logs live on your machine under `~/.config/paty/`.
+
+---
+
+## Screenshots
+
+<details>
+<summary><b>Command Palette</b> (<code>Cmd+K</code> / <code>m</code>) &amp; <b>Project Home / Ask</b> (<code>a</code>)</summary>
+
+### Two-level Command Palette
 ![paty command palette](docs/screenshot-palette.png)
 
-### Project Home &amp; Ask Assistant (`a` or click project header)
+### Project Home &amp; Docked Ask Assistant
 ![paty project home and ask](docs/screenshot-ask.png)
 
 </details>
 
+---
+
+## Features
+
+### Workspace & Terminals
+- **Multiple terminals per project &amp; side-by-side panes:** open additional terminals with `n`, toggle side-by-side panes with `p`, close with `x`, and reopen the last closed terminal with `Cmd+Shift+T`.
+- **Mouse &amp; TUI passthrough:** click projects/panes, forward mouse clicks, drags, and wheel scroll to full-screen TUIs (OpenCode, Claude Code, vim), scroll 5,000 lines of shell history, and `Cmd+Click` any URL.
+- **Attention alerts:** shows `!` in the sidebar and sends a native OS notification (with chat title and optional `terminal-notifier` support on macOS) when an agent waits for input.
+- **Status bar telemetry:** live CPU, RAM, and auto-hooked Claude Code model, effort, context usage, and 5h/7d rate limits.
+
+### AI, Voice & Browser
+- **Project Home &amp; Ask assistant:** select a project header (`● name`) or press `a` to open its Project Home with a docked `Ask` assistant, persistent per-project history (`~/.config/paty/ask/`), and CLI orchestration (`paty list`, `paty open`).
+- **Session Brief:** press `B` (`Shift+B`) to summarize what every open terminal and agent is currently doing.
+- **Personal Issues:** press `I` (`Shift+I`) to pick or create a private GitHub repository from inside paty and file, comment on, open, and close personal issues from any folder.
+- **Embedded Browser:** press `o` to open any URL natively inside paty via [`terminal-browser`](https://github.com/zenbu-labs/terminal-browser) (`PIXEL_EMBED` protocol, with 1-key install and OS-browser fallback).
+- **Local Speech-to-Text &amp; Read Aloud (PT/EN):** press `Ctrl+Space` from anywhere to dictate in Portuguese or English using the local `parakeet-tdt-0.6b-v3-Q8_0.gguf` model; press `s` (in Brief or Vim Copy) or `Ctrl+R` (in Ask) to hear replies read aloud with automatic PT-BR/English voice detection.
+- **Agent &amp; Skills:** search local skills (`S`), switch your default agent (`claude`, `opencode`, `codex`, `gemini`, `aider`), and launch it directly in a terminal.
+
+### Git & Worktrees
+- **Live git status:** shows current branch and dirty indicator (`*`) in the sidebar.
+- **Two-pane Diff viewer:** press `D` to browse changed files (`+N -M`) alongside their colored patch.
+- **Worktrees &amp; Ship workflows:** create sibling worktrees (`Worktree → New worktree...`), open/yank PRs (`Git`), or let your agent create PRs, fix failing CI checks, and squash-merge (`Ship`).
+
+---
+
 ## Install
 
+Requires Rust (`cargo`).
+
 ```sh
+git clone https://github.com/juninhopo/paty.git
+cd paty
 cargo install --path .
 ```
+
+Optional tools detected automatically when installed:
+- [`gh`](https://cli.github.com/) — Personal Issues, PRs, and Ship workflows
+- [`terminal-browser`](https://github.com/zenbu-labs/terminal-browser) — embedded browser tabs (can also be installed from inside paty on first use)
+- `terminal-notifier` (`brew install terminal-notifier`) — richer macOS notifications with terminal icon and click-to-focus
+
+---
 
 ## Usage
 
@@ -36,91 +92,64 @@ paty open ~/path/to/dir --title "task" -- cmd  # open a live terminal in paty an
 paty stop                                      # stop the background daemon and close all terminals
 ```
 
-Projects are stored locally on your machine at `~/.config/paty/projects.json`.
-Plain folders (including folders that contain multiple git repositories) work
-out of the box.
-
-## Features
-
-- **Background daemon:** quitting with `q` detaches without killing running
-  shells or agents; reopening `paty` reattaches automatically.
-- **Multiple terminals per project & panes:** press `n` to open additional
-  terminals in the same folder, navigate them from the sidebar, and press `p`
-  to view them side-by-side as panes.
-- **Project Home & Ask assistant:** click or select the project header
-  (`● name`) or press `a` to open its Project Home with a docked `Ask`
-  assistant and persistent per-project history (`~/.config/paty/ask/`).
-- **Personal issues (paty exclusive):** press `I` (`Shift+I`) to choose or
-  create a private GitHub repository from inside paty and file, comment on,
-  open, and close personal issues from any folder.
-- **Embedded Browser:** press `o` (or `Browser` in the palette) to open any URL
-  natively inside paty using `terminal-browser`'s `PIXEL_EMBED` protocol
-  (with 1-key install and OS-browser fallback).
-- **Local Speech-to-Text dictation (PT/EN):** press `Ctrl+Space` from anywhere
-  (or `v` in sidebar / `Ctrl+V` in Ask) to dictate in Portuguese or English
-  using the local `parakeet-tdt-0.6b-v3-Q8_0.gguf` model downloaded
-  automatically in the background to `~/.config/paty/models/`.
-- **Agent & Skills:** press `S` (or `Agent → Search skills...`) to search local
-  skills across `~/.claude/skills`, `~/.config/opencode/skills`, and project
-  folders; switch your default agent (`claude`, `opencode`, `codex`, `gemini`,
-  `aider`) and launch it in a terminal.
-- **Vim Copy Mode:** press `Ctrl+G` or `Alt+V` inside any terminal to navigate
-  the screen with Vim motions (`hjkl`, `w/W`, `e/E`, `b/B`, `0/^/$`, `g/G`),
-  select with `v`/`V`, yank to the clipboard with `y`, or press `o` to open the
-  URL / click under the cursor.
-- **Ship workflows:** `Ship → PR (agent)`, `Fix failing checks`, and
-  `Merge PR (squash)` right from the command palette.
-- **Event log:** press `L` to inspect, yank, or clear internal events and
-  notices (`~/.config/paty/paty.log`).
-- **Mouse & scrollback:** click projects/panes, forward mouse clicks and wheel
-  scroll to full-screen TUI apps (like OpenCode/vim), scroll 5000 lines of
-  shell history (`Ctrl+K`/`Ctrl+J` or mouse wheel), and `Cmd+Click` (or
-  `Ctrl+Click`) any URL to open it.
-- **Git & worktrees:** shows the current branch and dirty marker in the
-  sidebar, two-pane diff viewer (`D`), PR open/yank, and sibling worktree
-  creation (`Worktree → New worktree...`).
-- **Attention alerts:** shows `!` in the sidebar and sends a native OS
-  notification (with chat title, message, and optional `terminal-notifier`
-  support on macOS) when a terminal or agent requests attention.
-- **Status bar telemetry:** live CPU, RAM, and Claude Code model, effort,
-  context usage, and 5h/7d rate limits.
+---
 
 ## Keybindings
+
+### Sidebar & Layout
 
 | Key | Action |
 | --- | --- |
 | `j` / `k` or `↓` / `↑` | Next / previous row |
-| `g` / `G` | First / last row |
-| `J` / `K` or `Shift+↓` / `Shift+↑` | Reorder project or terminal in sidebar |
-| `=` / `+` / `>` or `-` / `<` | Grow / shrink sidebar (persisted) |
+| `g` / `G` | Jump to first / last row |
+| `J` / `K` or `Shift+↓` / `Shift+↑` | Reorder project or terminal |
 | `Space`, `h` / `l` | Fold / unfold project |
-| `Enter` | Open or focus terminal / Ask |
+| `Enter` | Open or focus terminal / browser / Ask |
 | `n` | New terminal in selected project |
 | `r` | Rename selected project or terminal |
 | `p` | Toggle side-by-side panes |
-| `x` / `Cmd+Shift+T` | Close selected terminal / revive last closed |
+| `x` / `Cmd+Shift+T` | Close terminal or browser / revive last closed terminal |
 | `d` / `u` | Remove project from sidebar / undo remove |
-| `D` / `B` | Open two-pane git diff viewer / Brief all sessions |
-| `I` (`Shift+I`) | Open personal issues |
-| `o` | Open URL in embedded browser (`terminal-browser`) |
-| `a` | Open Project Home / Ask assistant |
-| `Ctrl+Space` / `v` | Dictate PT/EN (speech to text) from anywhere |
-| `S` | Search local agent skills |
-| `L` | Open internal event log |
-| `Ctrl+G` / `Alt+V` (in terminal or Ask) | Enter Vim Copy Mode (`hjkl`, `w/e/b/E`, `Ctrl+U/D/B/F`, `v/V`, `y`, `o`, `s`) |
-| `Ctrl+Y` / `Ctrl+R` (in Ask) | Yank last reply / read last reply aloud |
-| `Ctrl+C` (in Ask) | Cancel in-flight assistant request |
-| `Shift+Enter` / `Alt+Enter` (in Ask) | Insert newline (bracketed paste supported) |
-| `Cmd+Backspace` / `Alt+Backspace` | Clear line / delete previous word |
+| `=` / `+` / `>` or `-` / `<` | Grow / shrink sidebar (persisted) |
 | `Ctrl+A` / `Ctrl+H` / `Ctrl+L` | Swap focus (sidebar ↔ panes) |
-| `Ctrl+K` / `Ctrl+J` (in terminal) | Scroll terminal history up / down (10 lines) |
-| `Ctrl+N` / `Ctrl+P` (in modals) | Navigate / scroll lists without leaving home row |
-| `Ctrl+Q` | Toggle sidebar |
-| `Alt+=` / `Alt+-` | Grow / shrink sidebar |
-| `Cmd+Click` / `Ctrl+Click` | Open URL under cursor |
+| `Ctrl+Q` | Toggle sidebar visibility |
 | `Cmd+K` / `Ctrl+K` / `m` | Open command palette |
 | `?` | Show keybindings |
-| `q` | Detach (keep terminals running) |
+| `q` | Detach (keep terminals running in background) |
+
+### Features & Tools
+
+| Key | Action |
+| --- | --- |
+| `a` | Open Project Home / Ask assistant |
+| `B` (`Shift+B`) | Brief every open session |
+| `D` (`Shift+D`) | Open two-pane git diff viewer |
+| `I` (`Shift+I`) | Open Personal Issues |
+| `o` | Open URL in embedded browser |
+| `S` (`Shift+S`) | Search local agent skills |
+| `L` (`Shift+L`) | Open internal event log |
+| `Ctrl+Space` / `v` | Dictate PT/EN (speech to text) from anywhere |
+| `Ctrl+G` / `Alt+V` | Vim Copy Mode (`hjkl`, `w/e/b/E`, `Ctrl+U/D/B/F`, `v/V`, `y`, `o`, `s`) |
+| `Ctrl+K` / `Ctrl+J` (in terminal) | Scroll terminal history up / down |
+| `Ctrl+Y` / `Ctrl+R` (in Ask) | Yank last reply / read last reply aloud |
+| `Shift+Enter` / `Alt+Enter` (in Ask) | Insert newline (bracketed paste supported) |
+| `Cmd+Backspace` / `Alt+Backspace` | Clear line / delete previous word |
+| `Cmd+Click` / `Ctrl+Click` | Open URL under cursor |
+
+---
+
+## Local Data
+
+Everything stays on your machine (respects `XDG_CONFIG_HOME`):
+
+- `~/.config/paty/projects.json` — registered project folders and order
+- `~/.config/paty/config.json` — sidebar width, default agent, and personal issues repo
+- `~/.config/paty/ask/` — per-project Ask conversation history
+- `~/.config/paty/models/` — cached local speech-to-text model (`parakeet-tdt-0.6b-v3-Q8_0.gguf`)
+- `~/.config/paty/daemon.sock` — background daemon Unix socket
+- `~/.config/paty/paty.log` — internal event log
+
+---
 
 ## License
 
