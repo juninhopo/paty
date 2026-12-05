@@ -54,6 +54,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     if let Some(dict) = &app.dictation {
         draw_dictation(frame, frame.area(), dict);
+    } else if let Some(idx) = app.confirm_remove {
+        draw_confirm_remove(frame, frame.area(), app, idx);
     } else if let Some(palette) = &app.palette {
         draw_palette(frame, frame.area(), app, palette);
     } else if let Some(brief) = &app.brief_view {
@@ -1241,6 +1243,57 @@ fn draw_palette(frame: &mut Frame, root: Rect, app: &App, palette: &Palette) {
     }
 }
 
+fn draw_confirm_remove(frame: &mut Frame, root: Rect, app: &App, idx: usize) {
+    let Some(project) = app.projects.get(idx) else {
+        return;
+    };
+    let width = 54.min(root.width.saturating_sub(4));
+    let height = 9.min(root.height.saturating_sub(4));
+    let area = Rect {
+        x: root.x + (root.width.saturating_sub(width)) / 2,
+        y: root.y + (root.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, area);
+
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(WARN_COLOR))
+        .title(Span::styled(
+            " Remove Project ",
+            Style::new().fg(WARN_COLOR).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let lines = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  Remove ", Style::new().fg(Color::White)),
+            Span::styled(
+                &project.name,
+                Style::new()
+                    .fg(project.color())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" from the sidebar?", Style::new().fg(Color::White)),
+        ]),
+        Line::from(Span::styled(
+            "  Files on disk and running terminals stay safe.",
+            Style::new().fg(TEXT_DIM),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  [Y]", Style::new().fg(OK_COLOR).add_modifier(Modifier::BOLD)),
+            Span::styled("es     ", Style::new().fg(Color::White)),
+            Span::styled("[N]", Style::new().fg(Color::Rgb(247, 118, 142)).add_modifier(Modifier::BOLD)),
+            Span::styled("o", Style::new().fg(Color::White)),
+        ]),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn draw_brief(frame: &mut Frame, root: Rect, brief: &crate::app::BriefView) {
     let width = 92.min(root.width.saturating_sub(4));
     let height = 26.min(root.height.saturating_sub(4));
@@ -1348,8 +1401,8 @@ fn draw_browser_fallback(frame: &mut Frame, root: Rect, url: &str) {
 fn draw_agent_modal(frame: &mut Frame, root: Rect, modal: &crate::app::AgentModal) {
     use crate::app::AgentModal;
 
-    let width = 80.min(root.width.saturating_sub(4));
-    let height = 22.min(root.height.saturating_sub(4));
+    let width = 94.min(root.width.saturating_sub(4));
+    let height = 24.min(root.height.saturating_sub(4));
     let area = Rect {
         x: root.x + (root.width.saturating_sub(width)) / 2,
         y: root.y + (root.height.saturating_sub(height)) / 2,
@@ -1490,6 +1543,139 @@ fn draw_agent_modal(frame: &mut Frame, root: Rect, modal: &crate::app::AgentModa
                 ]));
             }
             frame.render_widget(Paragraph::new(lines), inner);
+        }
+        AgentModal::BackgroundAgents {
+            items,
+            outside_only,
+            selected,
+        } => {
+            let visible: Vec<&crate::orphan_agents::AgentProcess> = items
+                .iter()
+                .filter(|a| !*outside_only || !a.inside_paty)
+                .collect();
+            let total_mb: u64 = items.iter().map(|i| i.ram_mb).sum();
+            let outside_count = items.iter().filter(|i| !i.inside_paty).count();
+            let outside_mb: u64 = items
+                .iter()
+                .filter(|i| !i.inside_paty)
+                .map(|i| i.ram_mb)
+                .sum();
+            let filter_tag = if *outside_only { "outside" } else { "all" };
+            let summary = format!(
+                " {} total ({}) · {} outside ({}) ",
+                items.len(),
+                crate::orphan_agents::format_ram(total_mb),
+                outside_count,
+                crate::orphan_agents::format_ram(outside_mb),
+            );
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(ACCENT))
+                .title(Span::styled(
+                    format!(" Running Agents [{filter_tag}] "),
+                    Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+                ))
+                .title_top(
+                    Line::from(Span::styled(
+                        summary,
+                        Style::new().fg(WARN_COLOR).add_modifier(Modifier::BOLD),
+                    ))
+                    .right_aligned(),
+                )
+                .title_bottom(
+                    Line::from(Span::styled(
+                        " Tab filter · j/k move · x Kill · K Force (-9) · r Refresh · <ESC> Close ",
+                        Style::new().fg(TEXT_DIM),
+                    ))
+                    .right_aligned(),
+                );
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+
+            if visible.is_empty() {
+                frame.render_widget(
+                    Paragraph::new(vec![
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            "  No matching coding agents running.",
+                            Style::new().fg(OK_COLOR),
+                        )),
+                    ]),
+                    inner,
+                );
+                return;
+            }
+
+            let [header_area, rows_area] =
+                Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(inner);
+
+            let header_text = format!(
+                "  {:<7}{:<7}{:<10}{:>7} {:>5}  {}",
+                "WHERE", "PID", "AGENT", "RAM", "CPU", "FOLDER · COMMAND"
+            );
+            let divider = "─".repeat(header_area.width as usize);
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(Span::styled(
+                        header_text,
+                        Style::new().fg(TEXT_DIM).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(divider, Style::new().fg(BORDER_DIM))),
+                ]),
+                header_area,
+            );
+
+            let row_w = rows_area.width as usize;
+            let mut lines = Vec::new();
+            for (idx, item) in visible.iter().enumerate() {
+                let is_sel = idx == *selected;
+                let bg = if is_sel { SELECT_BG } else { Color::Reset };
+                let ram = crate::orphan_agents::format_ram(item.ram_mb);
+                let cpu = format!("{:>4.1}%", item.cpu_pct);
+                let (tag, tag_color) = if item.inside_paty {
+                    ("[paty] ", OK_COLOR)
+                } else {
+                    ("[ext]  ", WARN_COLOR)
+                };
+                let ram_color = if item.ram_mb >= 512 {
+                    Color::Rgb(247, 118, 142)
+                } else if item.ram_mb >= 200 {
+                    WARN_COLOR
+                } else {
+                    OK_COLOR
+                };
+                let prefix = format!(
+                    "{tag}{:<6} {:<9} {:>7} {cpu}  ",
+                    item.pid, item.name, ram
+                );
+                let rem = row_w.saturating_sub(2 + prefix.chars().count());
+                let detail = format!("{} · {}", item.cwd, item.command);
+                let detail_trunc = truncate_chars(&detail, rem);
+                let pad = " ".repeat(
+                    row_w.saturating_sub(2 + prefix.chars().count() + detail_trunc.chars().count()),
+                );
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        if is_sel { "▌ " } else { "  " },
+                        Style::new().fg(ACCENT).bg(bg),
+                    ),
+                    Span::styled(tag, Style::new().fg(tag_color).bg(bg).add_modifier(Modifier::BOLD)),
+                    Span::styled(format!("{:<6} ", item.pid), Style::new().fg(TEXT_DIM).bg(bg)),
+                    Span::styled(
+                        format!("{:<9} ", item.name),
+                        Style::new().fg(ACCENT).bg(bg).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{:>7} ", ram),
+                        Style::new().fg(ram_color).bg(bg).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("{cpu}  "), Style::new().fg(TEXT_DIM).bg(bg)),
+                    Span::styled(detail_trunc, Style::new().fg(Color::White).bg(bg)),
+                    Span::styled(pad, Style::new().bg(bg)),
+                ]));
+            }
+            let scroll = (*selected as u16).saturating_sub(rows_area.height.saturating_sub(2));
+            frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), rows_area);
         }
     }
 }
@@ -2056,7 +2242,7 @@ fn draw_keys(frame: &mut Frame, root: Rect) {
         ("d / u", "Remove project / undo remove"),
         ("D / B", "Git diff panel / Brief all sessions"),
         ("I", "Open personal issues"),
-        ("a", "Open Ask assistant box"),
+        ("a / A", "Ask assistant / Background agents (RAM)"),
         ("v / Ctrl+Space", "Dictate PT/EN (works anywhere)"),
         ("S", "Search local agent skills"),
         ("L", "Open internal event log"),

@@ -55,6 +55,10 @@ voice dictation, personal issues, and a built-in assistant — written from scra
 - **Personal Issues:** press `I` (`Shift+I`) to pick or create a private GitHub repository from inside paty and file, comment on, open, and close personal issues from any folder.
 - **Embedded Browser:** press `o` to open any URL natively inside paty via [`terminal-browser`](https://github.com/zenbu-labs/terminal-browser) (`PIXEL_EMBED` protocol, with 1-key install and OS-browser fallback).
 - **Local Speech-to-Text &amp; Read Aloud (PT/EN):** press `Ctrl+Space` from anywhere to dictate in Portuguese or English using the local `parakeet-tdt-0.6b-v3-Q8_0.gguf` model; press `s` (in Brief or Vim Copy) or `Ctrl+R` (in Ask) to hear replies read aloud with automatic PT-BR/English voice detection.
+- **Running Agents monitor (RAM &amp; CPU):** press `A` (`Shift+A`) to see every
+  coding agent running on your machine (`[ext]` outside paty and `[paty]`
+  inside paty) sorted by RAM usage, filter with `Tab`, and terminate stray
+  processes (`x` / `K`).
 - **Agent &amp; Skills:** search local skills (`S`), switch your default agent (`claude`, `opencode`, `codex`, `gemini`, `aider`), and launch it directly in a terminal.
 
 ### Git & Worktrees
@@ -101,6 +105,7 @@ paty stop                                      # stop the background daemon and 
 | Key | Action |
 | --- | --- |
 | `j` / `k` or `↓` / `↑` | Next / previous row |
+| `Ctrl+D` / `Ctrl+U` | Jump 5 rows down / up in sidebar |
 | `g` / `G` | Jump to first / last row |
 | `J` / `K` or `Shift+↓` / `Shift+↑` | Reorder project or terminal |
 | `Space`, `h` / `l` | Fold / unfold project |
@@ -109,7 +114,7 @@ paty stop                                      # stop the background daemon and 
 | `r` | Rename selected project or terminal |
 | `p` | Toggle side-by-side panes |
 | `x` / `Cmd+Shift+T` | Close terminal or browser / revive last closed terminal |
-| `d` / `u` | Remove project from sidebar / undo remove |
+| `d` / `u` | Remove project from sidebar (`[Y]es/[N]o`, keeps terminals alive) / multi-level undo |
 | `=` / `+` / `>` or `-` / `<` | Grow / shrink sidebar (persisted) |
 | `Ctrl+A` / `Ctrl+H` / `Ctrl+L` | Swap focus (sidebar ↔ panes) |
 | `Ctrl+Q` | Toggle sidebar visibility |
@@ -121,7 +126,7 @@ paty stop                                      # stop the background daemon and 
 
 | Key | Action |
 | --- | --- |
-| `a` | Open Project Home / Ask assistant |
+| `a` / `A` | Open Project Home / Ask assistant · Running Agents monitor (RAM/CPU) |
 | `B` (`Shift+B`) | Brief every open session |
 | `D` (`Shift+D`) | Open two-pane git diff viewer |
 | `I` (`Shift+I`) | Open Personal Issues |

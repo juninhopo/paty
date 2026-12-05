@@ -15,6 +15,7 @@ use crate::git::{self, FileDiff, GitCache};
 use crate::issues::{self, IssueEntry, RepoEntry};
 use crate::log::EventLog;
 use crate::metrics::Metrics;
+use crate::orphan_agents::{self, AgentProcess};
 use crate::palette::{CommandId, Palette, PaletteMode, PromptKind};
 use crate::skills::{self, AgentOption, SkillEntry};
 use crate::store::{self, Project};
@@ -135,6 +136,11 @@ pub enum AgentModal {
         current: String,
         selected: usize,
     },
+    BackgroundAgents {
+        items: Vec<AgentProcess>,
+        outside_only: bool,
+        selected: usize,
+    },
 }
 
 pub enum IssueModal {
@@ -199,10 +205,11 @@ pub struct App {
     pub copy_mode: Option<CopyMode>,
     pub browser_fallback: Option<String>,
     pub brief_view: Option<BriefView>,
+    pub confirm_remove: Option<usize>,
     pub closed_history: Vec<(PathBuf, String)>,
     pub log: EventLog,
     pub log_view_scroll: Option<u16>,
-    pub last_removed: Option<(usize, Project)>,
+    pub removed_history: Vec<(usize, Project)>,
     pub show_keys: bool,
     pub toast: Option<Toast>,
     pub should_quit: bool,
@@ -249,10 +256,11 @@ impl App {
             copy_mode: None,
             browser_fallback: None,
             brief_view: None,
+            confirm_remove: None,
             closed_history: Vec::new(),
             log: EventLog::new(),
             log_view_scroll: None,
-            last_removed: None,
+            removed_history: Vec::new(),
             show_keys: false,
             toast: None,
             should_quit: false,
@@ -784,29 +792,39 @@ impl App {
         }
     }
 
+    pub fn prompt_remove_selected_project(&mut self) {
+        if self.selected < self.projects.len() {
+            self.confirm_remove = Some(self.selected);
+        } else {
+            self.notify_warn("no project selected");
+        }
+    }
+
     pub fn remove_selected_project(&mut self) {
         if self.selected < self.projects.len() {
             let idx = self.selected;
             let removed = self.projects.remove(idx);
             let name = removed.name.clone();
-            self.daemon.close_project(&removed.path);
             self.collapsed.remove(&removed.path);
-            self.last_removed = Some((idx, removed));
+            self.removed_history.push((idx, removed));
+            if self.removed_history.len() > 20 {
+                self.removed_history.remove(0);
+            }
             self.selected_term_id = None;
             if self.selected >= self.projects.len() && self.selected > 0 {
                 self.selected -= 1;
             }
             let _ = store::save(&self.projects);
-            self.toast = Some(Toast::info(format!("removed {name} — press u to undo")));
+            self.notify_info(format!("removed {name} — press u to undo (terminals kept alive)"));
             self.refresh_sessions();
         } else {
-            self.toast = Some(Toast::warn("no project selected"));
+            self.notify_warn("no project selected");
         }
     }
 
     pub fn undo_remove_project(&mut self) {
-        let Some((idx, project)) = self.last_removed.take() else {
-            self.toast = Some(Toast::warn("nothing to undo"));
+        let Some((idx, project)) = self.removed_history.pop() else {
+            self.notify_warn("nothing to undo");
             return;
         };
         let insert_at = idx.min(self.projects.len());
@@ -815,7 +833,8 @@ impl App {
         self.selected = insert_at;
         self.selected_term_id = None;
         let _ = store::save(&self.projects);
-        self.toast = Some(Toast::info(format!("restored {name}")));
+        self.refresh_sessions();
+        self.notify_info(format!("restored {name} with all live terminals"));
     }
 
     pub fn swap_focus(&mut self) {
@@ -853,6 +872,32 @@ impl App {
             .and_then(|cur| rows.iter().position(|r| *r == cur))
             .unwrap_or(0);
         self.apply_row(rows[(pos + rows.len() - 1) % rows.len()]);
+    }
+
+    pub fn select_next_by(&mut self, step: usize) {
+        let rows = self.sidebar_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let pos = self
+            .current_row()
+            .and_then(|cur| rows.iter().position(|r| *r == cur))
+            .unwrap_or(0);
+        let next = (pos + step).min(rows.len() - 1);
+        self.apply_row(rows[next]);
+    }
+
+    pub fn select_prev_by(&mut self, step: usize) {
+        let rows = self.sidebar_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let pos = self
+            .current_row()
+            .and_then(|cur| rows.iter().position(|r| *r == cur))
+            .unwrap_or(0);
+        let prev = pos.saturating_sub(step);
+        self.apply_row(rows[prev]);
     }
 
     pub fn select_first(&mut self) {
@@ -1211,6 +1256,19 @@ impl App {
         };
         self.copy_mode = Some(CopyMode::from_frame(id, frame));
         self.focus = Focus::Terminal;
+    }
+
+    pub fn open_background_agents(&mut self) {
+        let outside_only = matches!(
+            self.agent_modal,
+            Some(AgentModal::BackgroundAgents { outside_only: true, .. })
+        );
+        let items = orphan_agents::scan_all_agents();
+        self.agent_modal = Some(AgentModal::BackgroundAgents {
+            items,
+            outside_only,
+            selected: 0,
+        });
     }
 
     pub fn open_skills_search(&mut self) {
@@ -1674,6 +1732,10 @@ impl App {
                 self.palette = None;
                 self.launch_default_agent();
             }
+            CommandId::BackgroundAgents => {
+                self.palette = None;
+                self.open_background_agents();
+            }
             CommandId::Dictate => {
                 self.palette = None;
                 let target = if self.ask_box.is_some() {
@@ -1710,7 +1772,7 @@ impl App {
             }
             CommandId::RemoveProject => {
                 self.palette = None;
-                self.remove_selected_project();
+                self.prompt_remove_selected_project();
             }
             CommandId::UndoRemoveProject => {
                 self.palette = None;

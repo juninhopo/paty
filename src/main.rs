@@ -9,6 +9,7 @@ mod input;
 mod issues;
 mod log;
 mod metrics;
+mod orphan_agents;
 mod palette;
 mod skills;
 mod store;
@@ -200,6 +201,17 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
 
                 if app.dictation.is_some() {
                     handle_dictation_key(app, key);
+                } else if app.confirm_remove.is_some() {
+                    match key.code {
+                        KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                            app.confirm_remove = None;
+                            app.remove_selected_project();
+                        }
+                        KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                            app.confirm_remove = None;
+                        }
+                        _ => {}
+                    }
                 } else if app.copy_mode.is_some() {
                     handle_copy_mode_key(app, key);
                 } else if app.palette.is_some() {
@@ -282,6 +294,7 @@ fn flush_kitty_graphics(
     use std::io::Write;
 
     let overlay_open = app.palette.is_some()
+        || app.confirm_remove.is_some()
         || app.brief_view.is_some()
         || app.browser_fallback.is_some()
         || app.agent_modal.is_some()
@@ -504,12 +517,20 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Char('I'), _) => app.open_personal_issues(),
         (KeyCode::Char('i'), m) if m.contains(KeyModifiers::SHIFT) => app.open_personal_issues(),
         (KeyCode::Char('o'), _) => app.open_browser_prompt(),
+        (KeyCode::Char('A'), _) => app.open_background_agents(),
+        (KeyCode::Char('a'), m) if m.contains(KeyModifiers::SHIFT) => app.open_background_agents(),
         (KeyCode::Char('a'), m) if !m.contains(KeyModifiers::CONTROL) => app.open_ask(),
         (KeyCode::Char('v'), m) if !m.contains(KeyModifiers::CONTROL) => {
             app.start_dictation(voice::DictateTarget::Terminal);
         }
-        (KeyCode::Char('d'), _) => app.remove_selected_project(),
-        (KeyCode::Char('u'), _) => app.undo_remove_project(),
+        (KeyCode::Char('d'), m) if m.contains(KeyModifiers::CONTROL) => app.select_next_by(5),
+        (KeyCode::Char('u'), m) if m.contains(KeyModifiers::CONTROL) => app.select_prev_by(5),
+        (KeyCode::Char('d'), m) if !m.contains(KeyModifiers::CONTROL) => {
+            app.prompt_remove_selected_project();
+        }
+        (KeyCode::Char('u'), m) if !m.contains(KeyModifiers::CONTROL) => {
+            app.undo_remove_project();
+        }
         (KeyCode::Char(' '), _) => app.toggle_collapse_selected(),
         (KeyCode::Char('l'), m) if m.contains(KeyModifiers::CONTROL) => {
             app.open_or_focus_terminal();
@@ -865,6 +886,142 @@ fn handle_agent_key(app: &mut App, key: KeyEvent) {
                     app.agent_modal = Some(AgentModal::SwitchAgent {
                         agents,
                         current,
+                        selected,
+                    });
+                }
+            }
+        }
+        AgentModal::BackgroundAgents {
+            items,
+            mut outside_only,
+            mut selected,
+        } => {
+            let visible_indices: Vec<usize> = items
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| !outside_only || !a.inside_paty)
+                .map(|(i, _)| i)
+                .collect();
+            let total = visible_indices.len();
+            let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => return,
+                KeyCode::Tab => {
+                    outside_only = !outside_only;
+                    selected = 0;
+                    app.agent_modal = Some(AgentModal::BackgroundAgents {
+                        items,
+                        outside_only,
+                        selected,
+                    });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if total > 0 {
+                        selected = (selected + 1) % total;
+                    }
+                    app.agent_modal = Some(AgentModal::BackgroundAgents {
+                        items,
+                        outside_only,
+                        selected,
+                    });
+                }
+                KeyCode::Up | KeyCode::Char('k') if !shift => {
+                    if total > 0 {
+                        selected = (selected + total - 1) % total;
+                    }
+                    app.agent_modal = Some(AgentModal::BackgroundAgents {
+                        items,
+                        outside_only,
+                        selected,
+                    });
+                }
+                KeyCode::Char('r') => {
+                    app.agent_modal = Some(AgentModal::BackgroundAgents {
+                        items: orphan_agents::scan_all_agents(),
+                        outside_only,
+                        selected: 0,
+                    });
+                }
+                KeyCode::Char('x') => {
+                    if let Some(&orig) = visible_indices.get(selected)
+                        && let Some(target) = items.get(orig)
+                    {
+                        let pid = target.pid;
+                        let name = target.name.clone();
+                        let ram = orphan_agents::format_ram(target.ram_mb);
+                        match orphan_agents::kill_agent(pid, false) {
+                            Ok(true) => {
+                                app.notify_info(format!("killed {name} (PID {pid}, ~{ram})"));
+                                app.agent_modal = Some(AgentModal::BackgroundAgents {
+                                    items: orphan_agents::scan_all_agents(),
+                                    outside_only,
+                                    selected: 0,
+                                });
+                            }
+                            Ok(false) => {
+                                app.notify_warn(format!(
+                                    "{name} (PID {pid}) ignored SIGTERM — press K to force kill (-9)"
+                                ));
+                                app.agent_modal = Some(AgentModal::BackgroundAgents {
+                                    items: orphan_agents::scan_all_agents(),
+                                    outside_only,
+                                    selected,
+                                });
+                            }
+                            Err(e) => {
+                                app.notify_warn(e);
+                                app.agent_modal = Some(AgentModal::BackgroundAgents {
+                                    items,
+                                    outside_only,
+                                    selected,
+                                });
+                            }
+                        }
+                    } else {
+                        app.agent_modal = Some(AgentModal::BackgroundAgents {
+                            items,
+                            outside_only,
+                            selected,
+                        });
+                    }
+                }
+                KeyCode::Char('K') | KeyCode::Char('k') if shift => {
+                    if let Some(&orig) = visible_indices.get(selected)
+                        && let Some(target) = items.get(orig)
+                    {
+                        let pid = target.pid;
+                        let name = target.name.clone();
+                        let ram = orphan_agents::format_ram(target.ram_mb);
+                        match orphan_agents::kill_agent(pid, true) {
+                            Ok(_) => {
+                                app.notify_info(format!("force killed {name} (PID {pid}, ~{ram})"));
+                                app.agent_modal = Some(AgentModal::BackgroundAgents {
+                                    items: orphan_agents::scan_all_agents(),
+                                    outside_only,
+                                    selected: 0,
+                                });
+                            }
+                            Err(e) => {
+                                app.notify_warn(e);
+                                app.agent_modal = Some(AgentModal::BackgroundAgents {
+                                    items,
+                                    outside_only,
+                                    selected,
+                                });
+                            }
+                        }
+                    } else {
+                        app.agent_modal = Some(AgentModal::BackgroundAgents {
+                            items,
+                            outside_only,
+                            selected,
+                        });
+                    }
+                }
+                _ => {
+                    app.agent_modal = Some(AgentModal::BackgroundAgents {
+                        items,
+                        outside_only,
                         selected,
                     });
                 }

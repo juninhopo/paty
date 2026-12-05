@@ -443,6 +443,7 @@ impl DaemonClient {
         }
     }
 
+    #[allow(dead_code)]
     pub fn close_project(&mut self, path: &Path) {
         let _ = self.call(Request::CloseProject {
             path: path.to_path_buf(),

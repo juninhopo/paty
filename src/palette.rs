@@ -30,6 +30,7 @@ pub enum CommandId {
     SearchSkills,
     SwitchAgent,
     LaunchAgent,
+    BackgroundAgents,
     Dictate,
     ReadAloud,
     StopReading,
@@ -201,6 +202,11 @@ const PROJECT_COMMANDS: &[SubCommand] = &[
 ];
 
 const AGENT_COMMANDS: &[SubCommand] = &[
+    SubCommand {
+        id: CommandId::BackgroundAgents,
+        label: "Background agents (outside paty)",
+        shortcut: "A",
+    },
     SubCommand {
         id: CommandId::SearchSkills,
         label: "Search skills...",
