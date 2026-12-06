@@ -201,14 +201,15 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
 
                 if app.dictation.is_some() {
                     handle_dictation_key(app, key);
-                } else if app.confirm_remove.is_some() {
+                } else if app.confirm.is_some() {
                     match key.code {
                         KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
-                            app.confirm_remove = None;
-                            app.remove_selected_project();
+                            if let Some(action) = app.confirm.take() {
+                                app.execute_confirm(action);
+                            }
                         }
                         KeyCode::Char('n' | 'N') | KeyCode::Esc => {
-                            app.confirm_remove = None;
+                            app.confirm = None;
                         }
                         _ => {}
                     }
@@ -228,9 +229,18 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                     handle_log_key(app, key);
                 } else if app.diff_view.is_some() {
                     handle_diff_key(app, key);
-                } else if app.show_keys {
-                    if matches!(key.code, KeyCode::Esc | KeyCode::Char('?' | 'q')) {
-                        app.show_keys = false;
+                } else if let Some(query) = &mut app.keys_query {
+                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                    match key.code {
+                        KeyCode::Esc => app.keys_query = None,
+                        KeyCode::Char('?') if query.is_empty() => app.keys_query = None,
+                        KeyCode::Backspace => {
+                            query.pop();
+                        }
+                        KeyCode::Char(c) if !ctrl => {
+                            query.push(c);
+                        }
+                        _ => {}
                     }
                 } else if app.focus == Focus::Ask {
                     handle_ask_key(app, key);
@@ -294,7 +304,7 @@ fn flush_kitty_graphics(
     use std::io::Write;
 
     let overlay_open = app.palette.is_some()
-        || app.confirm_remove.is_some()
+        || app.confirm.is_some()
         || app.brief_view.is_some()
         || app.browser_fallback.is_some()
         || app.agent_modal.is_some()
@@ -302,7 +312,7 @@ fn flush_kitty_graphics(
         || app.diff_view.is_some()
         || app.log_view_scroll.is_some()
         || app.dictation.is_some()
-        || app.show_keys
+        || app.keys_query.is_some()
         || app.selected_home;
 
     let current_browser = if overlay_open {
@@ -509,7 +519,7 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Char('n'), _) => app.new_terminal_in_selected_project(),
         (KeyCode::Char('r'), _) => app.open_rename_selected(),
         (KeyCode::Char('p'), _) => app.run_command(palette::CommandId::TogglePanes),
-        (KeyCode::Char('x'), _) => app.close_selected_terminal(),
+        (KeyCode::Char('x'), _) => app.prompt_close_selected_terminal(),
         (KeyCode::Char('D'), _) => app.open_diff(),
         (KeyCode::Char('d'), m) if m.contains(KeyModifiers::SHIFT) => app.open_diff(),
         (KeyCode::Char('B'), _) => app.open_brief(true),
@@ -544,8 +554,10 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Char('G'), _) => app.select_last(),
         (KeyCode::Char('g'), m) if m.contains(KeyModifiers::SHIFT) => app.select_last(),
         (KeyCode::Char('g'), _) => app.select_first(),
-        (KeyCode::Char('?'), _) => app.show_keys = true,
-        (KeyCode::Char('/'), m) if m.contains(KeyModifiers::SHIFT) => app.show_keys = true,
+        (KeyCode::Char('?'), _) => app.keys_query = Some(String::new()),
+        (KeyCode::Char('/'), m) if m.contains(KeyModifiers::SHIFT) => {
+            app.keys_query = Some(String::new());
+        }
         (KeyCode::Char('a'), m) if m.contains(KeyModifiers::CONTROL) => app.swap_focus(),
         (KeyCode::Char('m'), _) | (KeyCode::Char('/'), _) => app.open_palette(),
         (KeyCode::Char('k'), m) if m.contains(KeyModifiers::CONTROL) => app.open_palette(),
@@ -946,77 +958,37 @@ fn handle_agent_key(app: &mut App, key: KeyEvent) {
                     if let Some(&orig) = visible_indices.get(selected)
                         && let Some(target) = items.get(orig)
                     {
-                        let pid = target.pid;
-                        let name = target.name.clone();
-                        let ram = orphan_agents::format_ram(target.ram_mb);
-                        match orphan_agents::kill_agent(pid, false) {
-                            Ok(true) => {
-                                app.notify_info(format!("killed {name} (PID {pid}, ~{ram})"));
-                                app.agent_modal = Some(AgentModal::BackgroundAgents {
-                                    items: orphan_agents::scan_all_agents(),
-                                    outside_only,
-                                    selected: 0,
-                                });
-                            }
-                            Ok(false) => {
-                                app.notify_warn(format!(
-                                    "{name} (PID {pid}) ignored SIGTERM — press K to force kill (-9)"
-                                ));
-                                app.agent_modal = Some(AgentModal::BackgroundAgents {
-                                    items: orphan_agents::scan_all_agents(),
-                                    outside_only,
-                                    selected,
-                                });
-                            }
-                            Err(e) => {
-                                app.notify_warn(e);
-                                app.agent_modal = Some(AgentModal::BackgroundAgents {
-                                    items,
-                                    outside_only,
-                                    selected,
-                                });
-                            }
-                        }
-                    } else {
-                        app.agent_modal = Some(AgentModal::BackgroundAgents {
-                            items,
+                        app.confirm = Some(app::ConfirmAction::KillAgent {
+                            pid: target.pid,
+                            name: target.name.clone(),
+                            ram: orphan_agents::format_ram(target.ram_mb),
+                            force: false,
                             outside_only,
-                            selected,
                         });
                     }
+                    app.agent_modal = Some(AgentModal::BackgroundAgents {
+                        items,
+                        outside_only,
+                        selected,
+                    });
                 }
                 KeyCode::Char('K') | KeyCode::Char('k') if shift => {
                     if let Some(&orig) = visible_indices.get(selected)
                         && let Some(target) = items.get(orig)
                     {
-                        let pid = target.pid;
-                        let name = target.name.clone();
-                        let ram = orphan_agents::format_ram(target.ram_mb);
-                        match orphan_agents::kill_agent(pid, true) {
-                            Ok(_) => {
-                                app.notify_info(format!("force killed {name} (PID {pid}, ~{ram})"));
-                                app.agent_modal = Some(AgentModal::BackgroundAgents {
-                                    items: orphan_agents::scan_all_agents(),
-                                    outside_only,
-                                    selected: 0,
-                                });
-                            }
-                            Err(e) => {
-                                app.notify_warn(e);
-                                app.agent_modal = Some(AgentModal::BackgroundAgents {
-                                    items,
-                                    outside_only,
-                                    selected,
-                                });
-                            }
-                        }
-                    } else {
-                        app.agent_modal = Some(AgentModal::BackgroundAgents {
-                            items,
+                        app.confirm = Some(app::ConfirmAction::KillAgent {
+                            pid: target.pid,
+                            name: target.name.clone(),
+                            ram: orphan_agents::format_ram(target.ram_mb),
+                            force: true,
                             outside_only,
-                            selected,
                         });
                     }
+                    app.agent_modal = Some(AgentModal::BackgroundAgents {
+                        items,
+                        outside_only,
+                        selected,
+                    });
                 }
                 _ => {
                     app.agent_modal = Some(AgentModal::BackgroundAgents {

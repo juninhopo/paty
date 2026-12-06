@@ -54,8 +54,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     if let Some(dict) = &app.dictation {
         draw_dictation(frame, frame.area(), dict);
-    } else if let Some(idx) = app.confirm_remove {
-        draw_confirm_remove(frame, frame.area(), app, idx);
+    } else if let Some(action) = &app.confirm {
+        draw_confirm(frame, frame.area(), action);
     } else if let Some(palette) = &app.palette {
         draw_palette(frame, frame.area(), app, palette);
     } else if let Some(brief) = &app.brief_view {
@@ -70,8 +70,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_log(frame, frame.area(), &app.log, scroll);
     } else if let Some(diff) = &app.diff_view {
         draw_diff(frame, frame.area(), diff);
-    } else if app.show_keys {
-        draw_keys(frame, frame.area());
+    } else if let Some(query) = &app.keys_query {
+        draw_keys(frame, frame.area(), query);
     }
 }
 
@@ -1243,11 +1243,51 @@ fn draw_palette(frame: &mut Frame, root: Rect, app: &App, palette: &Palette) {
     }
 }
 
-fn draw_confirm_remove(frame: &mut Frame, root: Rect, app: &App, idx: usize) {
-    let Some(project) = app.projects.get(idx) else {
-        return;
+fn draw_confirm(frame: &mut Frame, root: Rect, action: &crate::app::ConfirmAction) {
+    use crate::app::ConfirmAction;
+
+    let (title, question, note) = match action {
+        ConfirmAction::RemoveProject { name } => (
+            " Remove Project ",
+            format!("Remove {name} from the sidebar?"),
+            "Files on disk and running terminals stay safe (u to undo).".to_string(),
+        ),
+        ConfirmAction::CloseTerminal { title } => (
+            " Close Terminal ",
+            format!("Close terminal `{title}`?"),
+            "The running process inside it will be terminated (Cmd+Shift+T to revive).".to_string(),
+        ),
+        ConfirmAction::CloseBrowser { title } => (
+            " Close Browser ",
+            format!("Close browser tab `{title}`?"),
+            "Closes the embedded terminal-browser instance.".to_string(),
+        ),
+        ConfirmAction::KillAgent {
+            pid,
+            name,
+            ram,
+            force,
+            ..
+        } => {
+            let kind = if *force { "Force kill (-9)" } else { "Kill" };
+            (
+                if *force {
+                    " Force Kill Agent "
+                } else {
+                    " Kill Agent "
+                },
+                format!("{kind} {name} (PID {pid}, {ram})?"),
+                "Sends signal to terminate this background agent process.".to_string(),
+            )
+        }
+        ConfirmAction::StopDaemon => (
+            " Stop Daemon ",
+            "Stop paty daemon and close ALL running terminals?".to_string(),
+            "Every background shell and agent managed by paty will exit.".to_string(),
+        ),
     };
-    let width = 54.min(root.width.saturating_sub(4));
+
+    let width = 62.min(root.width.saturating_sub(4));
     let height = 9.min(root.height.saturating_sub(4));
     let area = Rect {
         x: root.x + (root.width.saturating_sub(width)) / 2,
@@ -1261,7 +1301,7 @@ fn draw_confirm_remove(frame: &mut Frame, root: Rect, app: &App, idx: usize) {
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(WARN_COLOR))
         .title(Span::styled(
-            " Remove Project ",
+            title,
             Style::new().fg(WARN_COLOR).add_modifier(Modifier::BOLD),
         ));
     let inner = block.inner(area);
@@ -1269,29 +1309,25 @@ fn draw_confirm_remove(frame: &mut Frame, root: Rect, app: &App, idx: usize) {
 
     let lines = vec![
         Line::from(""),
-        Line::from(vec![
-            Span::styled("  Remove ", Style::new().fg(Color::White)),
-            Span::styled(
-                &project.name,
-                Style::new()
-                    .fg(project.color())
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" from the sidebar?", Style::new().fg(Color::White)),
-        ]),
         Line::from(Span::styled(
-            "  Files on disk and running terminals stay safe.",
-            Style::new().fg(TEXT_DIM),
+            format!("  {question}"),
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
         )),
+        Line::from(Span::styled(format!("  {note}"), Style::new().fg(TEXT_DIM))),
         Line::from(""),
         Line::from(vec![
             Span::styled("  [Y]", Style::new().fg(OK_COLOR).add_modifier(Modifier::BOLD)),
             Span::styled("es     ", Style::new().fg(Color::White)),
-            Span::styled("[N]", Style::new().fg(Color::Rgb(247, 118, 142)).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "[N]",
+                Style::new()
+                    .fg(Color::Rgb(247, 118, 142))
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled("o", Style::new().fg(Color::White)),
         ]),
     ];
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 fn draw_brief(frame: &mut Frame, root: Rect, brief: &crate::app::BriefView) {
@@ -2203,9 +2239,51 @@ fn draw_diff(frame: &mut Frame, root: Rect, diff: &crate::app::DiffView) {
     }
 }
 
-fn draw_keys(frame: &mut Frame, root: Rect) {
-    let width = 58.min(root.width.saturating_sub(4));
-    let height = 31.min(root.height.saturating_sub(4));
+fn draw_keys(frame: &mut Frame, root: Rect, query: &str) {
+    let bindings: &[(&str, &str)] = &[
+        ("j / k, ↓ / ↑", "Next / previous row"),
+        ("Ctrl+D / Ctrl+U", "Jump 5 rows down / up in sidebar"),
+        ("g / G", "First / last row"),
+        ("J / K, Shift+↓/↑", "Reorder project or terminal"),
+        ("Space, h / l", "Fold / unfold project"),
+        ("Enter", "Open or focus terminal / browser / Ask"),
+        ("n", "New terminal in project"),
+        ("r", "Rename selected project / terminal"),
+        ("p", "Toggle side-by-side panes"),
+        ("x / Cmd+Shift+T", "Close terminal / revive closed"),
+        ("d / u", "Remove project ([Y]es/[N]o) / undo"),
+        ("D / B", "Git diff panel / Brief all sessions"),
+        ("I", "Open personal issues"),
+        ("o", "Open URL in embedded browser"),
+        ("a / A", "Ask assistant / Running Agents (RAM/CPU)"),
+        ("v / Ctrl+Space", "Dictate PT/EN (works anywhere)"),
+        ("Ctrl+G / Alt+V", "Vim Copy Mode (hjkl, E, v/V, y, o, s)"),
+        ("Ctrl+K / Ctrl+J", "Scroll terminal up / down"),
+        ("Ctrl+Y / Ctrl+R", "Ask: yank reply / read aloud"),
+        ("S", "Search local agent skills"),
+        ("L", "Open internal event log"),
+        ("Ctrl+A / Ctrl+H/L", "Swap focus (sidebar ↔ panes)"),
+        ("Ctrl+Q", "Toggle sidebar"),
+        ("= / + / > or - / <", "Grow / shrink sidebar (saved)"),
+        ("Cmd+K / Ctrl+K / m", "Command palette"),
+        ("?", "Show & search keybindings"),
+        ("q", "Detach (keep terminals alive)"),
+    ];
+
+    let q = query.trim().to_ascii_lowercase();
+    let filtered: Vec<&(&str, &str)> = bindings
+        .iter()
+        .filter(|(k, d)| {
+            if q.is_empty() {
+                return true;
+            }
+            let hay = format!("{k} {d}").to_ascii_lowercase();
+            q.split_whitespace().all(|w| hay.contains(w))
+        })
+        .collect();
+
+    let width = 68.min(root.width.saturating_sub(4));
+    let height = 28.min(root.height.saturating_sub(4));
     let area = Rect {
         x: root.x + (root.width.saturating_sub(width)) / 2,
         y: root.y + (root.height.saturating_sub(height)) / 2,
@@ -2219,54 +2297,44 @@ fn draw_keys(frame: &mut Frame, root: Rect) {
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
         .title(Span::styled(
-            " Keys ",
+            format!(" Keys ({}/{}) ", filtered.len(), bindings.len()),
             Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
         ))
         .title_bottom(
-            Line::from(Span::styled(" <ESC> Close ", Style::new().fg(TEXT_DIM))).right_aligned(),
+            Line::from(Span::styled(
+                " Type to filter · <ESC> Close ",
+                Style::new().fg(TEXT_DIM),
+            ))
+            .right_aligned(),
         );
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let bindings: &[(&str, &str)] = &[
-        ("j / k, ↓ / ↑", "Next / previous project"),
-        ("g / G", "First / last project"),
-        ("J / K, Shift+↓/↑", "Move project down / up"),
-        ("Space, h / l", "Fold / unfold project"),
-        ("Enter", "Open or focus terminal"),
-        ("n", "New terminal in project"),
-        ("r", "Rename selected project / terminal"),
-        ("p", "Toggle side-by-side panes"),
-        ("x / Cmd+Shift+T", "Close terminal / revive closed"),
-        ("d / u", "Remove project / undo remove"),
-        ("D / B", "Git diff panel / Brief all sessions"),
-        ("I", "Open personal issues"),
-        ("a / A", "Ask assistant / Background agents (RAM)"),
-        ("v / Ctrl+Space", "Dictate PT/EN (works anywhere)"),
-        ("S", "Search local agent skills"),
-        ("L", "Open internal event log"),
-        ("Ctrl+A / Ctrl+H/L", "Swap focus (sidebar ↔ terminal)"),
-        ("Ctrl+Q", "Toggle sidebar"),
-        ("= / + / >  or  - / <", "Grow / shrink sidebar (saved)"),
-        ("Mouse / Shift+PgUp", "Scroll terminal history"),
-        ("Cmd+K / Ctrl+K / m", "Command palette"),
-        ("?", "Show this keys list"),
-        ("q", "Detach (keep terminals alive)"),
-    ];
+    let [list_area, input_area] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(3)]).areas(inner);
 
     let mut lines = Vec::new();
-    lines.push(Line::from(""));
-    for (key, desc) in bindings {
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("  {key:<20}"),
-                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(*desc, Style::new().fg(Color::White)),
-        ]));
+    if filtered.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  No matching keybindings.",
+            Style::new().fg(TEXT_DIM),
+        )));
+    } else {
+        for (key, desc) in filtered {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {key:<20}"),
+                    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(*desc, Style::new().fg(Color::White)),
+            ]));
+        }
     }
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Paragraph::new(lines), list_area);
+
+    draw_palette_input(frame, input_area, " Search keys ", query, "<ESC> Close");
 }
 
 fn draw_vim_input(

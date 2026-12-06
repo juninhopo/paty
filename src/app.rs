@@ -125,6 +125,26 @@ impl BriefView {
     }
 }
 
+pub enum ConfirmAction {
+    RemoveProject {
+        name: String,
+    },
+    CloseTerminal {
+        title: String,
+    },
+    CloseBrowser {
+        title: String,
+    },
+    KillAgent {
+        pid: u32,
+        name: String,
+        ram: String,
+        force: bool,
+        outside_only: bool,
+    },
+    StopDaemon,
+}
+
 pub enum AgentModal {
     Skills {
         items: Vec<SkillEntry>,
@@ -205,12 +225,12 @@ pub struct App {
     pub copy_mode: Option<CopyMode>,
     pub browser_fallback: Option<String>,
     pub brief_view: Option<BriefView>,
-    pub confirm_remove: Option<usize>,
+    pub confirm: Option<ConfirmAction>,
     pub closed_history: Vec<(PathBuf, String)>,
     pub log: EventLog,
     pub log_view_scroll: Option<u16>,
     pub removed_history: Vec<(usize, Project)>,
-    pub show_keys: bool,
+    pub keys_query: Option<String>,
     pub toast: Option<Toast>,
     pub should_quit: bool,
 }
@@ -256,12 +276,12 @@ impl App {
             copy_mode: None,
             browser_fallback: None,
             brief_view: None,
-            confirm_remove: None,
+            confirm: None,
             closed_history: Vec::new(),
             log: EventLog::new(),
             log_view_scroll: None,
             removed_history: Vec::new(),
-            show_keys: false,
+            keys_query: None,
             toast: None,
             should_quit: false,
         };
@@ -792,11 +812,67 @@ impl App {
         }
     }
 
+    pub fn prompt_close_selected_terminal(&mut self) {
+        if let Some(b) = self.active_browser() {
+            self.confirm = Some(ConfirmAction::CloseBrowser {
+                title: b.title.clone(),
+            });
+            return;
+        }
+        if let Some(s) = self.active_session() {
+            self.confirm = Some(ConfirmAction::CloseTerminal {
+                title: s.title.clone(),
+            });
+        } else {
+            self.notify_warn("no open terminal here");
+        }
+    }
+
     pub fn prompt_remove_selected_project(&mut self) {
-        if self.selected < self.projects.len() {
-            self.confirm_remove = Some(self.selected);
+        if let Some(p) = self.projects.get(self.selected) {
+            self.confirm = Some(ConfirmAction::RemoveProject {
+                name: p.name.clone(),
+            });
         } else {
             self.notify_warn("no project selected");
+        }
+    }
+
+    pub fn execute_confirm(&mut self, action: ConfirmAction) {
+        match action {
+            ConfirmAction::RemoveProject { .. } => self.remove_selected_project(),
+            ConfirmAction::CloseTerminal { .. } | ConfirmAction::CloseBrowser { .. } => {
+                self.close_selected_terminal();
+            }
+            ConfirmAction::KillAgent {
+                pid,
+                name,
+                ram,
+                force,
+                outside_only,
+            } => {
+                match orphan_agents::kill_agent(pid, force) {
+                    Ok(true) => {
+                        let verb = if force { "force killed" } else { "killed" };
+                        self.notify_info(format!("{verb} {name} (PID {pid}, ~{ram})"));
+                    }
+                    Ok(false) => {
+                        self.notify_warn(format!(
+                            "{name} (PID {pid}) ignored SIGTERM — press K to force kill (-9)"
+                        ));
+                    }
+                    Err(e) => self.notify_warn(e),
+                }
+                self.agent_modal = Some(AgentModal::BackgroundAgents {
+                    items: orphan_agents::scan_all_agents(),
+                    outside_only,
+                    selected: 0,
+                });
+            }
+            ConfirmAction::StopDaemon => {
+                self.daemon.shutdown();
+                self.should_quit = true;
+            }
         }
     }
 
@@ -1368,7 +1444,7 @@ impl App {
 
     pub fn handle_click(&mut self, col: u16, row: u16, open_link: bool) {
         if self.palette.is_some()
-            || self.show_keys
+            || self.keys_query.is_some()
             || self.diff_view.is_some()
             || self.issue_modal.is_some()
             || self.agent_modal.is_some()
@@ -1448,7 +1524,7 @@ impl App {
     }
 
     pub fn handle_mouse_drag(&mut self, col: u16, row: u16) {
-        if self.palette.is_some() || self.show_keys || self.diff_view.is_some() {
+        if self.palette.is_some() || self.keys_query.is_some() || self.diff_view.is_some() {
             return;
         }
         let pos = ratatui::layout::Position::new(col, row);
@@ -1479,7 +1555,7 @@ impl App {
     }
 
     pub fn handle_mouse_up(&mut self, col: u16, row: u16) {
-        if self.palette.is_some() || self.show_keys || self.diff_view.is_some() {
+        if self.palette.is_some() || self.keys_query.is_some() || self.diff_view.is_some() {
             return;
         }
         let pos = ratatui::layout::Position::new(col, row);
@@ -1548,7 +1624,7 @@ impl App {
             return;
         }
         if self.palette.is_some()
-            || self.show_keys
+            || self.keys_query.is_some()
             || self.issue_modal.is_some()
             || self.agent_modal.is_some()
             || self.browser_fallback.is_some()
@@ -1630,7 +1706,7 @@ impl App {
             }
             CommandId::CloseTerminal => {
                 self.palette = None;
-                self.close_selected_terminal();
+                self.prompt_close_selected_terminal();
             }
             CommandId::RenameTerminal => {
                 let current = self.active_session().map(|s| s.title.clone());
@@ -1842,8 +1918,7 @@ impl App {
             }
             CommandId::StopDaemon => {
                 self.palette = None;
-                self.daemon.shutdown();
-                self.should_quit = true;
+                self.confirm = Some(ConfirmAction::StopDaemon);
             }
         }
     }
