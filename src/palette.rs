@@ -28,6 +28,8 @@ pub enum CommandId {
     OpenAsk,
     OpenTranslate,
     TagTerminal,
+    LinkTerminal,
+    OpenTerminalLink,
     OpenBrowser,
     SearchSkills,
     SwitchAgent,
@@ -94,6 +96,16 @@ const TERMINAL_COMMANDS: &[SubCommand] = &[
         id: CommandId::TagTerminal,
         label: "Tag... (move into a tag or create one)",
         shortcut: "T",
+    },
+    SubCommand {
+        id: CommandId::OpenTerminalLink,
+        label: "Open link",
+        shortcut: "f",
+    },
+    SubCommand {
+        id: CommandId::LinkTerminal,
+        label: "Link... (attach a URL, e.g. a Slack thread)",
+        shortcut: "F",
     },
     SubCommand {
         id: CommandId::CloseTerminal,
@@ -417,6 +429,7 @@ pub enum PromptKind {
     OpenBrowser,
     AssignTag,
     RenameTag,
+    LinkTerminal,
 }
 
 pub enum PaletteMode {

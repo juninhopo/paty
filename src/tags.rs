@@ -199,7 +199,7 @@ pub fn set_collapsed(items: &mut Vec<Item>, tag_idx: usize, collapsed: Option<bo
     *items = join(untagged, blocks);
 }
 
-fn path() -> PathBuf {
+pub fn config_file(name: &str) -> PathBuf {
     let base = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| {
@@ -208,18 +208,18 @@ fn path() -> PathBuf {
                 .map(|h| PathBuf::from(h).join(".config"))
         })
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("paty").join("tags.json")
+    base.join("paty").join(name)
 }
 
 pub fn load() -> Layouts {
-    fs::read_to_string(path())
+    fs::read_to_string(config_file("tags.json"))
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default()
 }
 
 pub fn save(layouts: &Layouts) {
-    let path = path();
+    let path = config_file("tags.json");
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }

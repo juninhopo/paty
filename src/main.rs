@@ -13,6 +13,7 @@ mod orphan_agents;
 mod palette;
 mod skills;
 mod store;
+mod links;
 mod tags;
 mod term;
 mod toast;
@@ -272,7 +273,14 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                 }
             }
             Event::Paste(text) => {
-                if let Some(translate) = &mut app.translate {
+                if let Some(palette) = &mut app.palette {
+                    if let PaletteMode::Prompt { input, .. } = &mut palette.mode {
+                        let pasted: String = text.chars().filter(|c| !c.is_control()).collect();
+                        let at = input.cursor.min(input.chars.len());
+                        input.chars.splice(at..at, pasted.chars());
+                        input.cursor = at + pasted.chars().count();
+                    }
+                } else if let Some(translate) = &mut app.translate {
                     if app.palette.is_none() {
                         translate
                             .input
@@ -571,6 +579,8 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Char('l'), m) if m.contains(KeyModifiers::CONTROL) => {
             app.open_or_focus_terminal();
         }
+        (KeyCode::Char('f'), m) if !m.contains(KeyModifiers::CONTROL) => app.open_selected_link(),
+        (KeyCode::Char('F'), _) => app.open_link_prompt(),
         (KeyCode::Char('T'), _) => app.open_tag_prompt(),
         (KeyCode::Char('t'), m) if m.contains(KeyModifiers::SHIFT) => app.open_tag_prompt(),
         (KeyCode::Char('t'), _) => app.open_translate(),

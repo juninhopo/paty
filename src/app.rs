@@ -10,6 +10,7 @@ use crate::ai_stats::AiStats;
 use crate::ask::AskBox;
 use crate::browser::{self, BrowserView};
 use crate::copy_mode::{CopyMode, VisualMode};
+use crate::links;
 use crate::tags;
 use crate::translate::TranslateView;
 use crate::daemon::{DaemonClient, SessionSummary};
@@ -52,6 +53,7 @@ pub struct LayoutHit {
     pub main_area: Rect,
     pub browser_inner: Option<Rect>,
     pub ask_history: Option<Rect>,
+    pub links: Vec<(Rect, String)>,
     pub panes: Vec<(Rect, Rect, u32)>,
     pub rows: Vec<(u16, u16, SidebarRow)>,
 }
@@ -208,6 +210,7 @@ pub struct App {
     pub daemon: DaemonClient,
     pub sessions: Vec<SessionSummary>,
     pub layouts: tags::Layouts,
+    pub links: links::Links,
     selected_tag: Option<(PathBuf, usize)>,
     pub frames: std::collections::HashMap<u32, TermFrame>,
     pub split_panes: bool,
@@ -260,6 +263,7 @@ impl App {
             daemon,
             sessions: Vec::new(),
             layouts: tags::load(),
+            links: links::load(),
             selected_tag: None,
             frames: std::collections::HashMap::new(),
             split_panes: false,
@@ -472,6 +476,27 @@ impl App {
             && &project.path == path
             && *idx < tags::tag_count(&self.project_items(path)))
         .then(|| (path.clone(), *idx))
+    }
+
+    pub fn link_for(&self, id: u32) -> Option<&str> {
+        let session = self.sessions.iter().find(|s| s.id == id)?;
+        links::get(&self.links, id, &session.path)
+    }
+
+    pub fn open_selected_link(&mut self) {
+        let Some(id) = self.active_terminal_id() else {
+            self.toast = Some(Toast::warn("no open terminal here"));
+            return;
+        };
+        match self.link_for(id).map(str::to_string) {
+            Some(url) => self.open_url(&url),
+            None => self.open_link_prompt(),
+        }
+    }
+
+    pub fn open_link_prompt(&mut self) {
+        self.open_palette();
+        self.run_command(CommandId::LinkTerminal);
     }
 
     pub fn open_tag_prompt(&mut self) {
@@ -1601,6 +1626,16 @@ impl App {
             return;
         }
         let pos = ratatui::layout::Position::new(col, row);
+        if let Some(url) = self
+            .hit
+            .links
+            .iter()
+            .find(|(area, _)| area.contains(pos))
+            .map(|(_, url)| url.clone())
+        {
+            self.open_url(&url);
+            return;
+        }
         if self.selected_home && self.hit.main_area.contains(pos) {
             self.sync_home_ask();
             self.focus = Focus::Ask;
@@ -1902,6 +1937,27 @@ impl App {
                         "Tag name (existing or new)",
                         String::new(),
                     );
+                }
+            }
+            CommandId::OpenTerminalLink => {
+                self.palette = None;
+                self.open_selected_link();
+            }
+            CommandId::LinkTerminal => {
+                let current = self
+                    .active_terminal_id()
+                    .map(|id| self.link_for(id).unwrap_or_default().to_string());
+                if let Some(url) = current {
+                    if let Some(palette) = &mut self.palette {
+                        palette.start_prompt(
+                            PromptKind::LinkTerminal,
+                            "Link URL (empty removes it)",
+                            url,
+                        );
+                    }
+                } else {
+                    self.palette = None;
+                    self.toast = Some(Toast::warn("no open terminal here"));
                 }
             }
             CommandId::RenameTerminal => {
@@ -2231,6 +2287,24 @@ impl App {
                 }
                 if let Some((path, idx)) = self.selected_tag_idx() {
                     self.update_items(&path, |items| tags::rename_tag(items, idx, &name));
+                }
+            }
+            PromptKind::LinkTerminal => {
+                let Some(session) = self.active_session() else {
+                    return;
+                };
+                let (id, path) = (session.id, session.path.clone());
+                if value.trim().is_empty() {
+                    if self.links.remove(&id).is_some() {
+                        links::save(&self.links);
+                        self.toast = Some(Toast::info("link removed"));
+                    }
+                } else if let Some(url) = links::normalize(&value) {
+                    self.links.insert(id, links::Link { url, path });
+                    links::save(&self.links);
+                    self.toast = Some(Toast::info("link saved — f or click opens it"));
+                } else {
+                    self.toast = Some(Toast::warn("not a valid URL"));
                 }
             }
             PromptKind::RenameTerminal => {

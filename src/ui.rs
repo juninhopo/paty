@@ -30,6 +30,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
 
     app.hit.rows.clear();
+    app.hit.links.clear();
     app.hit.panes.clear();
     app.hit.browser_inner = None;
     app.hit.ask_history = None;
@@ -603,6 +604,30 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
             block = block.title_top(
                 Line::from(Span::styled(hint, Style::new().fg(TEXT_DIM))).right_aligned(),
             );
+        }
+
+        let link = app.link_for(id).map(str::to_string);
+        if let Some(url) = &link {
+            let room = (pane_rect.width as usize).saturating_sub(20);
+            let shown = truncate_chars(url, room);
+            let label_width = shown.chars().count() as u16 + 4;
+            block = block.title_bottom(Line::from(vec![
+                Span::styled(" ↗ ", Style::new().fg(CYAN).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("{shown} "),
+                    Style::new().fg(CYAN).add_modifier(Modifier::UNDERLINED),
+                ),
+                Span::styled("click · f ", Style::new().fg(TEXT_DIM)),
+            ]));
+            app.hit.links.push((
+                Rect::new(
+                    pane_rect.x + 1,
+                    pane_rect.bottom().saturating_sub(1),
+                    label_width.min(pane_rect.width.saturating_sub(2)),
+                    1,
+                ),
+                url.clone(),
+            ));
         }
 
         let inner = block.inner(pane_rect);
@@ -2498,6 +2523,8 @@ fn draw_keys(frame: &mut Frame, root: Rect, query: &str) {
         ("S", "Search local agent skills"),
         ("t", "Translate text and browse translation history"),
         ("T", "Tag: move the selected terminal into a tag, or create a tag"),
+        ("f", "Open the link attached to the selected terminal (asks for one if none)"),
+        ("F", "Link: attach, change or remove the terminal's URL (e.g. a Slack thread)"),
         ("L", "Open internal event log"),
         ("Ctrl+A / Ctrl+H/L", "Swap focus (sidebar ↔ panes)"),
         ("Ctrl+Q", "Toggle sidebar"),
