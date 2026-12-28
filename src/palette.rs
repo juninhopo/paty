@@ -26,6 +26,7 @@ pub enum CommandId {
     NewPersonalIssue,
     ConfigureIssuesRepo,
     OpenAsk,
+    OpenTranslate,
     OpenBrowser,
     SearchSkills,
     SwitchAgent,
@@ -329,6 +330,14 @@ pub const GROUPS: &[CommandGroup] = &[
             id: CommandId::OpenAsk,
             description: "open ask box",
             shortcut: "a",
+        },
+    },
+    CommandGroup {
+        name: "Translate",
+        kind: GroupKind::Direct {
+            id: CommandId::OpenTranslate,
+            description: "translate text and browse history",
+            shortcut: "t",
         },
     },
     CommandGroup {

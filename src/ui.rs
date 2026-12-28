@@ -59,6 +59,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_confirm(frame, frame.area(), action);
     } else if let Some(palette) = &app.palette {
         draw_palette(frame, frame.area(), app, palette);
+    } else if let Some(translate) = &app.translate {
+        draw_translate(frame, frame.area(), translate);
     } else if let Some(brief) = &app.brief_view {
         draw_brief(frame, frame.area(), brief);
     } else if let Some(url) = &app.browser_fallback {
@@ -1422,6 +1424,169 @@ fn draw_brief(frame: &mut Frame, root: Rect, brief: &crate::app::BriefView) {
     );
 }
 
+fn draw_translate(frame: &mut Frame, root: Rect, view: &crate::translate::TranslateView) {
+    let width = 100.min(root.width.saturating_sub(4));
+    let height = 32.min(root.height.saturating_sub(2));
+    let area = Rect {
+        x: root.x + (root.width.saturating_sub(width)) / 2,
+        y: root.y + (root.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, area);
+
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Span::styled(
+            " Translate ",
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+        ))
+        .title_top(
+            Line::from(Span::styled(
+                format!(" {} (Tab) ", view.direction_label()),
+                Style::new().fg(WARN_COLOR),
+            ))
+            .right_aligned(),
+        )
+        .title_bottom(
+            Line::from(Span::styled(
+                " <ENTER> Translate / copy selected · ↑↓ History · Ctrl+Y Copy · Ctrl+D Delete · <ESC> Close ",
+                Style::new().fg(TEXT_DIM),
+            ))
+            .right_aligned(),
+        );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let text_w = inner.width.saturating_sub(4).max(1) as usize;
+    let input_rows = view
+        .input
+        .split('\n')
+        .map(|l| (l.chars().count() + 1) / text_w + 1)
+        .sum::<usize>()
+        .clamp(1, 6) as u16;
+    let [input_area, status_area, history_area] = Layout::vertical([
+        Constraint::Length(input_rows),
+        Constraint::Length(2),
+        Constraint::Fill(1),
+    ])
+    .areas(inner);
+
+    let last = view.input.split('\n').count().saturating_sub(1);
+    let input_lines: Vec<Line> = view
+        .input
+        .split('\n')
+        .enumerate()
+        .map(|(i, part)| {
+            let mut spans = vec![
+                Span::styled(if i == 0 { " > " } else { "   " }, Style::new().fg(TEXT_DIM)),
+                Span::styled(part, Style::new().fg(Color::White)),
+            ];
+            if i == last {
+                spans.push(Span::styled("_", Style::new().fg(ACCENT)));
+            }
+            Line::from(spans)
+        })
+        .collect();
+    let total_rows: usize = view
+        .input
+        .split('\n')
+        .map(|l| (l.chars().count() + 1) / text_w + 1)
+        .sum();
+    frame.render_widget(
+        Paragraph::new(input_lines)
+            .wrap(Wrap { trim: false })
+            .scroll(((total_rows as u16).saturating_sub(input_rows), 0)),
+        input_area,
+    );
+
+    let status = if let Some(secs) = view.busy_secs() {
+        Line::from(Span::styled(
+            format!(" Translating · {} ", term::format_idle_age(secs)),
+            Style::new().fg(Color::Black).bg(WARN_COLOR).add_modifier(Modifier::BOLD),
+        ))
+    } else if let Some(err) = &view.error {
+        Line::from(Span::styled(format!(" {err}"), Style::new().fg(WARN_COLOR)))
+    } else {
+        Line::from(Span::styled(
+            format!(" History · {} saved", view.history.len()),
+            Style::new().fg(TEXT_DIM),
+        ))
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(
+                "─".repeat(inner.width as usize),
+                Style::new().fg(BORDER_DIM),
+            )),
+            status,
+        ]),
+        status_area,
+    );
+
+    let hist_w = history_area.width.max(1) as usize;
+    let now = crate::translate::now_secs();
+    let mut lines: Vec<Line> = Vec::new();
+    let mut rows = 0u16;
+    let mut selected_rows = (0u16, 0u16);
+    for (i, entry) in view.history.iter().enumerate() {
+        let selected = i == view.selected;
+        let start = rows;
+        let bar = if selected { " ▌ " } else { "   " };
+        let age = term::format_idle_age(now.saturating_sub(entry.at));
+        let target = if entry.target.is_empty() {
+            String::new()
+        } else {
+            format!(" · → {}", entry.target)
+        };
+        let mut entry_lines = vec![Line::from(vec![
+            Span::styled(bar, Style::new().fg(ACCENT)),
+            Span::styled(format!("{age} ago{target}"), Style::new().fg(TEXT_DIM)),
+        ])];
+        for l in entry.source.lines() {
+            entry_lines.push(Line::from(vec![
+                Span::styled(bar, Style::new().fg(ACCENT)),
+                Span::styled(l.to_string(), Style::new().fg(TEXT_DIM)),
+            ]));
+        }
+        for l in entry.text.lines() {
+            entry_lines.push(Line::from(vec![
+                Span::styled(bar, Style::new().fg(ACCENT)),
+                Span::styled(
+                    l.to_string(),
+                    Style::new().fg(if selected { Color::White } else { CYAN }),
+                ),
+            ]));
+        }
+        entry_lines.push(Line::default());
+        for l in &entry_lines {
+            rows += l.width().max(1).div_ceil(hist_w) as u16;
+        }
+        if selected {
+            selected_rows = (start, rows);
+        }
+        lines.extend(entry_lines);
+    }
+    if lines.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " Type or paste text and press Enter. The translation is copied to the clipboard.",
+            Style::new().fg(TEXT_DIM),
+        )));
+    }
+    let scroll = if selected_rows.1 > history_area.height {
+        (selected_rows.1 - history_area.height).min(selected_rows.0)
+    } else {
+        0
+    };
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        history_area,
+    );
+}
+
 fn draw_browser_fallback(frame: &mut Frame, root: Rect, url: &str) {
     let width = 76.min(root.width.saturating_sub(4));
     let height = 11.min(root.height.saturating_sub(4));
@@ -2298,6 +2463,7 @@ fn draw_keys(frame: &mut Frame, root: Rect, query: &str) {
         ("Ctrl+K / Ctrl+J", "Scroll terminal up / down"),
         ("Ctrl+Y / Ctrl+R", "Ask: yank reply / read aloud"),
         ("S", "Search local agent skills"),
+        ("t", "Translate text and browse translation history"),
         ("L", "Open internal event log"),
         ("Ctrl+A / Ctrl+H/L", "Swap focus (sidebar ↔ panes)"),
         ("Ctrl+Q", "Toggle sidebar"),

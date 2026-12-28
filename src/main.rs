@@ -15,6 +15,7 @@ mod skills;
 mod store;
 mod term;
 mod toast;
+mod translate;
 mod ui;
 mod voice;
 
@@ -232,6 +233,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                     handle_copy_mode_key(app, key);
                 } else if app.palette.is_some() {
                     handle_palette_key(app, key);
+                } else if app.translate.is_some() {
+                    handle_translate_key(app, key);
                 } else if app.brief_view.is_some() {
                     handle_brief_key(app, key);
                 } else if app.browser_fallback.is_some() {
@@ -268,7 +271,13 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                 }
             }
             Event::Paste(text) => {
-                if app.focus == Focus::Ask
+                if let Some(translate) = &mut app.translate {
+                    if app.palette.is_none() {
+                        translate
+                            .input
+                            .push_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                    }
+                } else if app.focus == Focus::Ask
                     && app.palette.is_none()
                     && let Some(ask) = &mut app.ask_box
                 {
@@ -321,6 +330,7 @@ fn flush_kitty_graphics(
     let overlay_open = app.palette.is_some()
         || app.confirm.is_some()
         || app.brief_view.is_some()
+        || app.translate.is_some()
         || app.browser_fallback.is_some()
         || app.agent_modal.is_some()
         || app.issue_modal.is_some()
@@ -560,6 +570,7 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Char('l'), m) if m.contains(KeyModifiers::CONTROL) => {
             app.open_or_focus_terminal();
         }
+        (KeyCode::Char('t'), _) => app.open_translate(),
         (KeyCode::Char('L'), _) => app.open_log(),
         (KeyCode::Char('l'), m) if m.contains(KeyModifiers::SHIFT) => app.open_log(),
         (KeyCode::Char('S'), _) => app.open_skills_search(),
@@ -711,6 +722,33 @@ fn handle_copy_mode_key(app: &mut App, key: KeyEvent) {
                 Err(e) => app.notify_warn(e),
             }
         }
+        _ => {}
+    }
+}
+
+fn handle_translate_key(app: &mut App, key: KeyEvent) {
+    let Some(translate) = &mut app.translate else {
+        return;
+    };
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let newline = key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Esc => app.translate = None,
+        KeyCode::Enter if newline => translate.input.push('\n'),
+        KeyCode::Enter if translate.input.trim().is_empty() => app.copy_selected_translation(),
+        KeyCode::Enter => translate.submit(),
+        KeyCode::Tab => translate.cycle_direction(),
+        KeyCode::Up => translate.select_newer(),
+        KeyCode::Down => translate.select_older(),
+        KeyCode::Char('p' | 'k') if ctrl => translate.select_newer(),
+        KeyCode::Char('n' | 'j') if ctrl => translate.select_older(),
+        KeyCode::Char('y') if ctrl => app.copy_selected_translation(),
+        KeyCode::Char('d') if ctrl => translate.delete_selected(),
+        KeyCode::Char('u') if ctrl => translate.input.clear(),
+        KeyCode::Backspace => {
+            translate.input.pop();
+        }
+        KeyCode::Char(c) if !ctrl => translate.input.push(c),
         _ => {}
     }
 }

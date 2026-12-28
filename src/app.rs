@@ -10,6 +10,7 @@ use crate::ai_stats::AiStats;
 use crate::ask::AskBox;
 use crate::browser::{self, BrowserView};
 use crate::copy_mode::{CopyMode, VisualMode};
+use crate::translate::TranslateView;
 use crate::daemon::{DaemonClient, SessionSummary};
 use crate::git::{self, FileDiff, GitCache};
 use crate::issues::{self, IssueEntry, RepoEntry};
@@ -227,6 +228,7 @@ pub struct App {
     pub copy_mode: Option<CopyMode>,
     pub browser_fallback: Option<String>,
     pub brief_view: Option<BriefView>,
+    pub translate: Option<TranslateView>,
     pub confirm: Option<ConfirmAction>,
     pub closed_history: Vec<(PathBuf, String)>,
     pub log: EventLog,
@@ -279,6 +281,7 @@ impl App {
             copy_mode: None,
             browser_fallback: None,
             brief_view: None,
+            translate: None,
             confirm: None,
             closed_history: Vec::new(),
             log: EventLog::new(),
@@ -305,6 +308,12 @@ impl App {
         }
         if let Some(brief) = &mut self.brief_view {
             brief.poll();
+        }
+        if let Some(text) = self.translate.as_mut().and_then(TranslateView::poll) {
+            match CopyMode::copy_text(&text) {
+                Ok(n) => self.notify_info(format!("translation copied ({n} chars)")),
+                Err(e) => self.notify_warn(e),
+            }
         }
         if let Some(dict) = &mut self.dictation {
             dict.poll();
@@ -1156,6 +1165,25 @@ impl App {
         self.toast = Some(Toast::warn(msg));
     }
 
+    pub fn open_translate(&mut self) {
+        self.translate = Some(TranslateView::open());
+    }
+
+    pub fn copy_selected_translation(&mut self) {
+        let Some(text) = self
+            .translate
+            .as_ref()
+            .and_then(|t| t.selected_text())
+            .map(str::to_string)
+        else {
+            return;
+        };
+        match CopyMode::copy_text(&text) {
+            Ok(n) => self.notify_info(format!("translation copied ({n} chars)")),
+            Err(e) => self.notify_warn(e),
+        }
+    }
+
     pub fn open_log(&mut self) {
         let end = self.log.entries.len().saturating_sub(1) as u16;
         self.log_view_scroll = Some(end);
@@ -1458,6 +1486,7 @@ impl App {
             || self.issue_modal.is_some()
             || self.agent_modal.is_some()
             || self.brief_view.is_some()
+            || self.translate.is_some()
             || self.log_view_scroll.is_some()
         {
             return;
@@ -1827,6 +1856,10 @@ impl App {
             CommandId::OpenAsk => {
                 self.palette = None;
                 self.open_ask();
+            }
+            CommandId::OpenTranslate => {
+                self.palette = None;
+                self.open_translate();
             }
             CommandId::OpenBrowser => {
                 if let Some(palette) = &mut self.palette {

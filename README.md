@@ -56,6 +56,7 @@ voice dictation, personal issues, and a built-in assistant — written from scra
 - **Session Brief:** press `B` (`Shift+B`) to summarize what every open terminal and agent is currently doing.
 - **Personal Issues:** press `I` (`Shift+I`) to pick or create a private GitHub repository from inside paty and file, comment on, open, and close personal issues from any folder.
 - **Embedded Browser:** press `o` to open any URL natively inside paty via [`terminal-browser`](https://github.com/zenbu-labs/terminal-browser) (`PIXEL_EMBED` protocol, with 1-key install and OS-browser fallback).
+- **Translate with history:** press `t` (or `Translate` in the palette) to translate between two languages (Portuguese/English by default, set `translate_languages` in `~/.config/paty/config.json`); every translation is copied to the clipboard and saved so you can browse it later.
 - **Local Speech-to-Text &amp; Read Aloud (PT/EN):** press `Ctrl+Space` from anywhere to dictate in Portuguese or English using the local `parakeet-tdt-0.6b-v3-Q8_0.gguf` model; press `s` (in Brief or Vim Copy) or `Ctrl+R` (in Ask) to hear replies read aloud with automatic PT-BR/English voice detection.
 - **Running Agents monitor (RAM &amp; CPU):** press `A` (`Shift+A`) to see every
   coding agent running on your machine (`[ext]` outside paty and `[paty]`
@@ -129,6 +130,7 @@ paty stop                                      # stop the background daemon and 
 | Key | Action |
 | --- | --- |
 | `a` / `A` | Open Project Home / Ask assistant · Running Agents monitor (RAM/CPU) |
+| `t` | Translate (auto-detects direction, copies the result, keeps history in `~/.config/paty/translate/`) |
 | `B` (`Shift+B`) | Brief every open session |
 | `D` (`Shift+D`) | Open two-pane git diff viewer |
 | `I` (`Shift+I`) | Open Personal Issues |
