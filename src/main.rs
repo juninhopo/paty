@@ -65,6 +65,21 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
 
+    if args.first().map(String::as_str) == Some("transcribe") {
+        let Some(file) = args.get(1) else {
+            eprintln!("usage: paty transcribe <pcm16-16khz-mono-file>");
+            std::process::exit(2);
+        };
+        match voice::transcribe_pcm16_file(std::path::Path::new(file)) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+
     if args.first().map(String::as_str) == Some("list") {
         let projects = store::load();
         let sessions = daemon::DaemonClient::connect_or_spawn()
@@ -598,6 +613,14 @@ fn handle_copy_mode_key(app: &mut App, key: KeyEvent) {
             _ => {}
         }
     }
+    if matches!(key.code, KeyCode::Char('u')) {
+        app.scroll_copy_mode(12);
+        return;
+    }
+    if matches!(key.code, KeyCode::Char('d')) {
+        app.scroll_copy_mode(-12);
+        return;
+    }
     if key.code == KeyCode::PageUp {
         app.scroll_copy_mode(10);
         return;
@@ -671,10 +694,10 @@ fn handle_copy_mode_key(app: &mut App, key: KeyEvent) {
             let url = cm.url_under_cursor();
             let col = cm.col as u16;
             let row = cm.row as u16;
-            app.copy_mode = None;
             if let Some(url) = url {
                 app.open_url(&url);
             } else if let Some(id) = term_id {
+                app.copy_mode = None;
                 app.daemon.mouse(id, 0, col, row, true);
                 app.daemon.mouse(id, 0, col, row, false);
                 app.notify_info(format!("clicked ({col}, {row})"));

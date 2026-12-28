@@ -395,6 +395,40 @@ fn run_dictation(stop: Arc<AtomicBool>, tx: &Sender<DictateEvent>) -> Result<(),
     Ok(())
 }
 
+/// Transcribes raw 16 kHz mono signed 16-bit little-endian PCM.
+pub fn transcribe_pcm16_file(path: &std::path::Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let samples: Vec<f32> = bytes
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+        .collect();
+    if samples.len() < 1_600 {
+        return Err("recording too short".into());
+    }
+    let model_file = model_path();
+    if !model_file.is_file() {
+        download_model_file()?;
+    }
+    transcribe_cpp::disable_logging();
+    let model = Model::load(&model_file)
+        .map_err(|e| format!("failed to load model {}: {e}", model_file.display()))?;
+    let threads = thread::available_parallelism().map_or(2, usize::from).min(4);
+    let mut session = model
+        .session_with(&SessionOptions {
+            n_threads: threads as i32,
+            ..SessionOptions::default()
+        })
+        .map_err(|e| format!("speech session failed: {e}"))?;
+    let result = session
+        .run(&samples, &RunOptions::default())
+        .map_err(|e| format!("transcription failed: {e}"))?;
+    let text = result.text.trim().to_string();
+    if text.is_empty() {
+        return Err("no speech detected".into());
+    }
+    Ok(text)
+}
+
 fn open_microphone(audio_tx: Sender<Vec<f32>>) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
     let device = host

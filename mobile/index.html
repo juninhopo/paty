@@ -1,0 +1,1085 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+  <meta name="theme-color" content="#0b0f17" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+  <link rel="manifest" href="/manifest.json" />
+  <title>Paty Mobile</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #111827;
+      --card: #161f31;
+      --border: #1f2a40;
+      --fg: #e5e7eb;
+      --muted: #94a3b8;
+      --accent: #34d399;
+      --warn: #f59e0b;
+      --danger: #f87171;
+      --blue: #38bdf8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      height: 100dvh;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+    }
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      height: 100dvh;
+    }
+    .topbar {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: calc(env(safe-area-inset-top, 0px) + 8px) 10px 8px 10px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .btn {
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--fg);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn:active { opacity: 0.75; }
+    .btn-accent { background: var(--accent); color: #061410; border-color: var(--accent); }
+    .title-wrap {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    .title-proj {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--accent);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .title-sess {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--fg);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .term-wrap {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      -webkit-overflow-scrolling: touch;
+      background: #090d14;
+      padding: 6px 6px 10px 6px;
+    }
+    .term-pre {
+      font-family: "SF Mono", "Menlo", ui-monospace, monospace;
+      font-size: var(--term-font, 10px);
+      line-height: 1.42;
+      white-space: pre;
+      color: #e5e7eb;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .term-pre.big { font-size: 13px; line-height: 1.38; }
+    .cursor-cell {
+      background: #34d399 !important;
+      color: #061410 !important;
+      border-radius: 1px;
+    }
+    .term-link {
+      color: #38bdf8 !important;
+      text-decoration: underline;
+      text-underline-offset: 2px;
+      cursor: pointer;
+    }
+    .quickbar {
+      flex: 0 0 auto;
+      display: flex;
+      gap: 6px;
+      padding: 6px 8px;
+      overflow-x: auto;
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      -webkit-overflow-scrolling: touch;
+    }
+    .qbtn {
+      flex: 0 0 auto;
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--fg);
+      border-radius: 7px;
+      padding: 6px 10px;
+      font-family: ui-monospace, Menlo, monospace;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .qbtn:active { background: #26334d; }
+    .qbtn.danger { color: var(--danger); border-color: rgba(248, 113, 113, 0.35); }
+    .composer {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: flex-end;
+      gap: 8px;
+      padding: 8px 10px calc(env(safe-area-inset-bottom, 0px) + 10px) 10px;
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+    }
+    .composer textarea {
+      flex: 1;
+      min-height: 42px;
+      max-height: 120px;
+      line-height: 22px;
+      resize: none;
+      background: #0d1320;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 12px;
+      color: var(--fg);
+      font-family: inherit;
+      font-size: 16px;
+      outline: none;
+    }
+    .composer textarea:focus { border-color: var(--accent); }
+    .send-btn {
+      height: 40px;
+      padding: 0 16px;
+      border-radius: 10px;
+      background: var(--accent);
+      color: #061410;
+      border: none;
+      font-size: 14px;
+      font-weight: 800;
+    }
+    .icon-btn {
+      height: 40px;
+      width: 40px;
+      flex: 0 0 auto;
+      border-radius: 10px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--fg);
+      font-size: 18px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .icon-btn:active { opacity: 0.7; }
+    .icon-btn.recording { background: var(--danger); border-color: var(--danger); }
+    .modal-bg {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.72);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 80;
+    }
+    .modal-bg.open { display: flex; }
+    .modal-card {
+      width: 100%;
+      max-width: 360px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .modal-card h2 { font-size: 16px; color: var(--accent); }
+    .modal-card label { font-size: 11px; color: var(--muted); font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; }
+    .modal-card select, .modal-card input {
+      width: 100%;
+      background: #0d1320;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+      color: var(--fg);
+      font-size: 15px;
+      outline: none;
+    }
+    .preset-row { display: flex; gap: 6px; }
+    .preset-btn {
+      flex: 1;
+      padding: 9px 6px;
+      border-radius: 8px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--fg);
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .preset-btn.active { border-color: var(--accent); background: #142625; color: var(--accent); }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+    .drawer-bg {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.65);
+      display: none;
+      z-index: 50;
+    }
+    .drawer-bg.open { display: flex; }
+    .drawer {
+      width: 86%;
+      max-width: 340px;
+      height: 100%;
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      padding-top: env(safe-area-inset-top);
+      padding-bottom: env(safe-area-inset-bottom);
+    }
+    .drawer-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      font-weight: 800;
+      font-size: 15px;
+      color: var(--accent);
+    }
+    .drawer-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px;
+    }
+    .proj-group { margin-bottom: 12px; }
+    .proj-name {
+      font-size: 11px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--blue);
+      padding: 4px 8px;
+    }
+    .sess-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 10px;
+      border-radius: 9px;
+      margin-bottom: 4px;
+      background: var(--card);
+      border: 1px solid transparent;
+    }
+    .sess-item.active { border-color: var(--accent); background: #142625; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: #475569; }
+    .dot.busy { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+    .dot.attn { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+    .sess-title {
+      flex: 1;
+      min-width: 0;
+      font-size: 13px;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .login-screen {
+      position: fixed;
+      inset: 0;
+      background: var(--bg);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      z-index: 100;
+    }
+    .login-card {
+      width: 100%;
+      max-width: 340px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .login-card h1 { font-size: 20px; color: var(--accent); }
+    .login-card p { font-size: 13px; color: var(--muted); }
+    .login-card input {
+      width: 100%;
+      background: #0d1320;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      color: var(--fg);
+      font-size: 22px;
+      letter-spacing: 0.25em;
+      text-align: center;
+      outline: none;
+    }
+    .login-err { color: var(--danger); font-size: 12px; min-height: 16px; }
+  </style>
+</head>
+<body>
+  <div class="login-screen" id="loginScreen">
+    <div class="login-card">
+      <h1>Paty Mobile</h1>
+      <p>Enter your Paty Mobile PIN / password.</p>
+      <input id="pinInput" type="password" inputmode="numeric" maxlength="32" placeholder="••••••••" autocomplete="current-password" />
+      <div class="login-err" id="loginErr"></div>
+      <button class="btn btn-accent" id="loginBtn" type="button" style="padding:12px;font-size:15px;">Unlock Paty</button>
+    </div>
+  </div>
+
+  <div class="app">
+    <div class="topbar">
+      <button class="btn" id="menuBtn" type="button">☰ Tabs</button>
+      <div class="title-wrap">
+        <div class="title-proj" id="projLabel">PATY</div>
+        <div class="title-sess" id="sessLabel">Select a session</div>
+      </div>
+      <button class="btn" id="notifyBtn" type="button" title="Enable push notifications">🔔</button>
+      <button class="btn" id="zoomBtn" type="button">A+</button>
+      <button class="btn" id="scrollUpBtn" type="button">▲</button>
+      <button class="btn" id="scrollDnBtn" type="button">▼</button>
+      <button class="btn" id="scrollBotBtn" type="button">⤓</button>
+    </div>
+
+    <div class="term-wrap" id="termWrap">
+      <pre class="term-pre" id="termPre">Connecting to Paty daemon...</pre>
+    </div>
+
+    <div class="quickbar">
+      <button class="qbtn" data-bytes="[13]">Enter</button>
+      <button class="qbtn" data-bytes="[27]">Esc</button>
+      <button class="qbtn danger" data-bytes="[3]">Ctrl+C</button>
+      <button class="qbtn" data-bytes="[9]">Tab</button>
+      <button class="qbtn" data-bytes="[27,91,90]">Shift+Tab</button>
+      <button class="qbtn" data-bytes="[27,91,65]">↑</button>
+      <button class="qbtn" data-bytes="[27,91,66]">↓</button>
+      <button class="qbtn" data-bytes="[121,13]">y</button>
+      <button class="qbtn" data-bytes="[110,13]">n</button>
+    </div>
+
+    <div class="composer">
+      <input id="fileInput" type="file" accept="image/*" style="display:none" />
+      <button class="icon-btn" id="attachBtn" type="button" title="Send screenshot / photo">📷</button>
+      <button class="icon-btn" id="micBtn" type="button" title="Record audio">🎤</button>
+      <textarea id="msgInput" rows="1" placeholder="Message..."></textarea>
+      <button class="send-btn" id="sendBtn" type="button">Send</button>
+    </div>
+  </div>
+
+  <div class="drawer-bg" id="drawerBg">
+    <div class="drawer">
+      <div class="drawer-head">
+        <span>PATY SESSIONS</span>
+        <div style="display:flex;gap:6px;">
+          <button class="btn btn-accent" id="newSessBtn" type="button">+ New</button>
+          <button class="btn" id="closeDrawerBtn" type="button">✕</button>
+        </div>
+      </div>
+      <div class="drawer-list" id="drawerList"></div>
+    </div>
+  </div>
+
+  <div class="modal-bg" id="newModal">
+    <div class="modal-card">
+      <h2>New Terminal Session</h2>
+      <div>
+        <label for="projSelect">Project</label>
+        <select id="projSelect"></select>
+      </div>
+      <div>
+        <label>Start Command</label>
+        <div class="preset-row" id="presetRow">
+          <button class="preset-btn active" type="button" data-cmd="opencode">OpenCode</button>
+          <button class="preset-btn" type="button" data-cmd="claude">Claude</button>
+          <button class="preset-btn" type="button" data-cmd="">Shell</button>
+        </div>
+      </div>
+      <div>
+        <label for="newTitleInput">Tab Title (optional)</label>
+        <input id="newTitleInput" type="text" placeholder="e.g. OpenCode" />
+      </div>
+      <div class="modal-actions">
+        <button class="btn" id="newCancelBtn" type="button">Cancel</button>
+        <button class="btn btn-accent" id="newCreateBtn" type="button">Create Terminal</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const loginScreen = document.getElementById("loginScreen");
+      const pinInput = document.getElementById("pinInput");
+      const loginErr = document.getElementById("loginErr");
+      const loginBtn = document.getElementById("loginBtn");
+      const menuBtn = document.getElementById("menuBtn");
+      const drawerBg = document.getElementById("drawerBg");
+      const closeDrawerBtn = document.getElementById("closeDrawerBtn");
+      const drawerList = document.getElementById("drawerList");
+      const projLabel = document.getElementById("projLabel");
+      const sessLabel = document.getElementById("sessLabel");
+      const termPre = document.getElementById("termPre");
+      const termWrap = document.getElementById("termWrap");
+      const msgInput = document.getElementById("msgInput");
+      const sendBtn = document.getElementById("sendBtn");
+      const attachBtn = document.getElementById("attachBtn");
+      const fileInput = document.getElementById("fileInput");
+      const micBtn = document.getElementById("micBtn");
+      const newSessBtn = document.getElementById("newSessBtn");
+      const newModal = document.getElementById("newModal");
+      const projSelect = document.getElementById("projSelect");
+      const newTitleInput = document.getElementById("newTitleInput");
+      const newCancelBtn = document.getElementById("newCancelBtn");
+      const newCreateBtn = document.getElementById("newCreateBtn");
+      const zoomBtn = document.getElementById("zoomBtn");
+      const notifyBtn = document.getElementById("notifyBtn");
+      const scrollUpBtn = document.getElementById("scrollUpBtn");
+      const scrollDnBtn = document.getElementById("scrollDnBtn");
+      const scrollBotBtn = document.getElementById("scrollBotBtn");
+
+      let selectedPresetCmd = "opencode";
+      document.querySelectorAll(".preset-btn").forEach((b) => {
+        b.addEventListener("click", () => {
+          document.querySelectorAll(".preset-btn").forEach((x) => x.classList.remove("active"));
+          b.classList.add("active");
+          selectedPresetCmd = b.dataset.cmd || "";
+        });
+      });
+
+      newSessBtn.addEventListener("click", async () => {
+        drawerBg.classList.remove("open");
+        const r = await fetch("/api/projects").then((x) => x.json()).catch(() => ({ projects: [] }));
+        projSelect.replaceChildren();
+        for (const pr of r.projects || []) {
+          const opt = document.createElement("option");
+          opt.value = pr.path;
+          opt.textContent = pr.name;
+          projSelect.appendChild(opt);
+        }
+        newTitleInput.value = "";
+        newModal.classList.add("open");
+      });
+      newCancelBtn.addEventListener("click", () => newModal.classList.remove("open"));
+      newModal.addEventListener("click", (e) => {
+        if (e.target === newModal) newModal.classList.remove("open");
+      });
+      newCreateBtn.addEventListener("click", async () => {
+        const projPath = projSelect.value;
+        if (!projPath) return;
+        const title = newTitleInput.value.trim() || (selectedPresetCmd === "opencode" ? "OpenCode" : selectedPresetCmd === "claude" ? "Claude" : "shell");
+        newCreateBtn.disabled = true;
+        newCreateBtn.textContent = "Opening...";
+        try {
+          const r = await fetch("/api/new", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ path: projPath, title, command: selectedPresetCmd }),
+          }).then((x) => x.json());
+          newModal.classList.remove("open");
+          await refreshSessions();
+          if (r.ok && r.id) selectSession(r.id);
+        } finally {
+          newCreateBtn.disabled = false;
+          newCreateBtn.textContent = "Create Terminal";
+        }
+      });
+
+      attachBtn.addEventListener("click", () => fileInput.click());
+      fileInput.addEventListener("change", async () => {
+        const file = fileInput.files && fileInput.files[0];
+        fileInput.value = "";
+        if (!file) return;
+        attachBtn.textContent = "⏳";
+        try {
+          const b64 = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => {
+              const s = String(reader.result || "");
+              const comma = s.indexOf(",");
+              resolve(comma >= 0 ? s.slice(comma + 1) : s);
+            };
+            reader.onerror = reject;
+            reader.readAsDataURL(file);
+          });
+          const res = await fetch("/api/upload", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name: file.name || "screenshot.png", b64 }),
+          }).then((x) => x.json());
+          if (res.ok && res.path) {
+            const cur = msgInput.value.trim();
+            msgInput.value = cur ? `${cur}\n${res.path} ` : `${res.path} `;
+            msgInput.focus();
+          }
+        } catch (err) {
+          alert("Upload failed: " + (err.message || err));
+        } finally {
+          attachBtn.textContent = "📷";
+        }
+      });
+
+      let recorder = null;
+
+      async function toPcm16Base64(blob) {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        const ctx = new Ctx();
+        const decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
+        ctx.close();
+        const rate = 16000;
+        const offline = new OfflineAudioContext(1, Math.ceil(decoded.duration * rate), rate);
+        const src = offline.createBufferSource();
+        src.buffer = decoded;
+        src.connect(offline.destination);
+        src.start();
+        const mono = (await offline.startRendering()).getChannelData(0);
+        const pcm = new Int16Array(mono.length);
+        for (let i = 0; i < mono.length; i++) {
+          pcm[i] = Math.max(-1, Math.min(1, mono[i])) * 32767;
+        }
+        const bytes = new Uint8Array(pcm.buffer);
+        let bin = "";
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+        }
+        return btoa(bin);
+      }
+
+      async function transcribeRecording(blob) {
+        micBtn.textContent = "⏳";
+        micBtn.disabled = true;
+        try {
+          const pcm16 = await toPcm16Base64(blob);
+          const res = await fetch("/api/transcribe", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ pcm16 }),
+          }).then((x) => x.json());
+          if (!res.ok) throw new Error(res.error || "transcription failed");
+          const cur = msgInput.value.trim();
+          msgInput.value = cur ? `${cur} ${res.text}` : res.text;
+          msgInput.dispatchEvent(new Event("input"));
+        } catch (err) {
+          alert("Audio failed: " + (err.message || err));
+        } finally {
+          micBtn.textContent = "🎤";
+          micBtn.disabled = false;
+        }
+      }
+
+      micBtn.addEventListener("click", async () => {
+        if (recorder) {
+          recorder.stop();
+          return;
+        }
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          const chunks = [];
+          recorder = new MediaRecorder(stream);
+          recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+          recorder.onstop = () => {
+            stream.getTracks().forEach((t) => t.stop());
+            const type = recorder.mimeType;
+            recorder = null;
+            micBtn.classList.remove("recording");
+            transcribeRecording(new Blob(chunks, { type }));
+          };
+          recorder.start();
+          micBtn.classList.add("recording");
+          micBtn.textContent = "⏹";
+        } catch (err) {
+          recorder = null;
+          alert("Microphone unavailable: " + (err.message || err));
+        }
+      });
+
+      let sessions = [];
+      let activeId = null;
+      let pollTimer = null;
+      let lastFrameJson = "";
+
+      const ANSI_16 = [
+        "#0f172a","#ef4444","#22c55e","#eab308","#3b82f6","#c084fc","#06b6d4","#e2e8f0",
+        "#64748b","#f87171","#4ade80","#facc15","#60a5fa","#d8b4fe","#22d3ee","#ffffff"
+      ];
+      function colorCss(c) {
+        if (!c || c === "Default") return null;
+        if (typeof c === "object") {
+          if (typeof c.Idx === "number") {
+            const i = c.Idx;
+            if (i < 16) return ANSI_16[i];
+            if (i < 232) {
+              const n = i - 16;
+              const r = Math.floor(n / 36), g = Math.floor((n % 36) / 6), b = n % 6;
+              const v = (x) => (x === 0 ? 0 : 55 + x * 40);
+              return `rgb(${v(r)},${v(g)},${v(b)})`;
+            }
+            const gray = 8 + (i - 232) * 10;
+            return `rgb(${gray},${gray},${gray})`;
+          }
+          if (Array.isArray(c.Rgb)) {
+            return `rgb(${c.Rgb[0]},${c.Rgb[1]},${c.Rgb[2]})`;
+          }
+        }
+        return null;
+      }
+
+      const URL_RE = /(https?:\/\/[^\s<>"'\]})]+)/g;
+
+      function appendTextWithLinks(parent, text, fg, bg, st) {
+        if (!text || !text.includes("http")) {
+          if (!fg && !bg && !st.bold && !st.dim && !st.italic && !st.underline) {
+            parent.appendChild(document.createTextNode(text));
+          } else {
+            parent.appendChild(makeSpan(text, fg, bg, st, false));
+          }
+          return;
+        }
+        URL_RE.lastIndex = 0;
+        let last = 0;
+        let m;
+        while ((m = URL_RE.exec(text)) !== null) {
+          let rawUrl = m[1];
+          let trail = "";
+          while (rawUrl.length > 8 && /[.,;:!?]$/.test(rawUrl)) {
+            trail = rawUrl.slice(-1) + trail;
+            rawUrl = rawUrl.slice(0, -1);
+          }
+          if (m.index > last) {
+            const pre = text.slice(last, m.index);
+            if (!fg && !bg && !st.bold && !st.dim && !st.italic && !st.underline) {
+              parent.appendChild(document.createTextNode(pre));
+            } else {
+              parent.appendChild(makeSpan(pre, fg, bg, st, false));
+            }
+          }
+          const a = document.createElement("a");
+          a.className = "term-link";
+          a.href = rawUrl;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = rawUrl;
+          parent.appendChild(a);
+          if (trail) parent.appendChild(document.createTextNode(trail));
+          last = m.index + m[1].length;
+        }
+        if (last < text.length) {
+          const rest = text.slice(last);
+          if (!fg && !bg && !st.bold && !st.dim && !st.italic && !st.underline) {
+            parent.appendChild(document.createTextNode(rest));
+          } else {
+            parent.appendChild(makeSpan(rest, fg, bg, st, false));
+          }
+        }
+      }
+
+      function renderFrame(frame) {
+        if (!frame || !Array.isArray(frame.rows)) {
+          termPre.textContent = "Session ended or empty.";
+          return;
+        }
+        const key = JSON.stringify(frame);
+        if (key === lastFrameJson) return;
+        lastFrameJson = key;
+
+        const frag = document.createDocumentFragment();
+        const curRow = frame.cursor ? frame.cursor[0] : -1;
+        const curCol = frame.cursor ? frame.cursor[1] : -1;
+
+        frame.rows.forEach((runs, rIdx) => {
+          let col = 0;
+          for (const run of runs) {
+            const text = run.text || "";
+            const st = run.style || {};
+            const fg = colorCss(st.fg);
+            const bg = colorCss(st.bg);
+            const isCurRow = rIdx === curRow && curCol >= col && curCol < col + text.length;
+
+            if (isCurRow) {
+              const offset = curCol - col;
+              const before = text.slice(0, offset);
+              const ch = text[offset] || " ";
+              const after = text.slice(offset + 1);
+              if (before) appendTextWithLinks(frag, before, fg, bg, st);
+              frag.appendChild(makeSpan(ch, fg, bg, st, true));
+              if (after) appendTextWithLinks(frag, after, fg, bg, st);
+            } else {
+              appendTextWithLinks(frag, text, fg, bg, st);
+            }
+            col += text.length;
+          }
+          frag.appendChild(document.createTextNode("\n"));
+        });
+        termPre.replaceChildren(frag);
+        // Auto-fit font size to terminal column width so right edge is never clipped on iPhone!
+        if (!termPre.classList.contains("big") && frame.rows.length > 0) {
+          let maxCols = 80;
+          for (const runs of frame.rows) {
+            let c = 0;
+            for (const run of runs) c += (run.text || "").length;
+            if (c > maxCols) maxCols = c;
+          }
+          const availW = Math.max(280, termWrap.clientWidth - 12);
+          const fitPx = Math.max(9.5, Math.min(12, availW / (maxCols * 0.6)));
+          termPre.style.setProperty("--term-font", `${fitPx.toFixed(2)}px`);
+        }
+      }
+
+      function makeSpan(text, fg, bg, st, isCursor) {
+        const sp = document.createElement("span");
+        sp.textContent = text;
+        if (isCursor) {
+          sp.className = "cursor-cell";
+        } else {
+          if (fg) sp.style.color = fg;
+          if (bg) sp.style.backgroundColor = bg;
+          if (st.bold) sp.style.fontWeight = "700";
+          if (st.dim) sp.style.opacity = "0.55";
+          if (st.italic) sp.style.fontStyle = "italic";
+          if (st.underline) sp.style.textDecoration = "underline";
+        }
+        return sp;
+      }
+
+      function renderDrawer() {
+        const grouped = new Map();
+        for (const s of sessions) {
+          const p = s.project || "other";
+          if (!grouped.has(p)) grouped.set(p, []);
+          grouped.get(p).push(s);
+        }
+        const frag = document.createDocumentFragment();
+        for (const [proj, list] of grouped.entries()) {
+          const grp = document.createElement("div");
+          grp.className = "proj-group";
+          const hdr = document.createElement("div");
+          hdr.className = "proj-name";
+          hdr.textContent = proj;
+          grp.appendChild(hdr);
+          for (const s of list) {
+            const row = document.createElement("div");
+            row.className = s.id === activeId ? "sess-item active" : "sess-item";
+            const dot = document.createElement("span");
+            dot.className = s.needs_attention ? "dot attn" : s.busy ? "dot busy" : "dot";
+            const title = document.createElement("span");
+            title.className = "sess-title";
+            title.textContent = s.title || `Session ${s.id}`;
+            row.appendChild(dot);
+            row.appendChild(title);
+            row.addEventListener("click", () => {
+              selectSession(s.id);
+              drawerBg.classList.remove("open");
+            });
+            grp.appendChild(row);
+          }
+          frag.appendChild(grp);
+        }
+        drawerList.replaceChildren(frag);
+      }
+
+      function selectSession(id) {
+        activeId = id;
+        lastFrameJson = "";
+        const s = sessions.find((x) => x.id === id);
+        if (s) {
+          projLabel.textContent = s.project || "PATY";
+          sessLabel.textContent = s.title || `Session ${s.id}`;
+          fetch("/api/ack", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id }),
+          }).catch(() => {});
+        }
+        renderDrawer();
+        pollOnce();
+      }
+
+      async function refreshSessions() {
+        const r = await fetch("/api/sessions");
+        if (r.status === 401) {
+          loginScreen.style.display = "flex";
+          return false;
+        }
+        const j = await r.json();
+        if (j.ok && Array.isArray(j.sessions)) {
+          sessions = j.sessions;
+          if (!activeId || !sessions.some((s) => s.id === activeId)) {
+            const preferred = sessions.find((s) => s.busy) || sessions[0];
+            if (preferred) {
+              activeId = preferred.id;
+              projLabel.textContent = preferred.project || "PATY";
+              sessLabel.textContent = preferred.title || `Session ${preferred.id}`;
+            }
+          } else {
+            const cur = sessions.find((s) => s.id === activeId);
+            if (cur) {
+              projLabel.textContent = cur.project || "PATY";
+              sessLabel.textContent = cur.title || `Session ${cur.id}`;
+            }
+          }
+          renderDrawer();
+        }
+        return true;
+      }
+
+      async function pollOnce() {
+        if (document.hidden || !activeId) return;
+        try {
+          const r = await fetch(`/api/frame?id=${activeId}`);
+          if (r.status === 401) {
+            loginScreen.style.display = "flex";
+            return;
+          }
+          const j = await r.json();
+          if (j.ok) renderFrame(j.frame);
+        } catch (_) {}
+      }
+
+      function startPolling() {
+        if (pollTimer) clearInterval(pollTimer);
+        let tick = 0;
+        pollTimer = setInterval(() => {
+          if (document.hidden) return;
+          pollOnce();
+          tick++;
+          if (tick % 8 === 0) refreshSessions();
+        }, 400);
+      }
+
+      async function sendText() {
+        const text = msgInput.value;
+        if (!activeId) return;
+        msgInput.value = "";
+        msgInput.style.height = "40px";
+        await fetch("/api/input", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: activeId, text, enter: true }),
+        });
+        setTimeout(pollOnce, 120);
+      }
+
+      sendBtn.addEventListener("click", sendText);
+      const isTouchDevice = () =>
+        window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
+      msgInput.addEventListener("input", () => {
+        msgInput.style.height = "40px";
+        msgInput.style.height = Math.min(120, msgInput.scrollHeight) + "px";
+      });
+      msgInput.addEventListener("keydown", (e) => {
+        // On mobile (iPhone), Return inserts a newline; tap the green Send button to submit.
+        if (e.key === "Enter" && !e.shiftKey && !isTouchDevice()) {
+          e.preventDefault();
+          sendText();
+        }
+      });
+
+      document.querySelectorAll(".qbtn").forEach((b) => {
+        b.addEventListener("click", async () => {
+          if (!activeId) return;
+          const bytes = JSON.parse(b.dataset.bytes);
+          await fetch("/api/input", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: activeId, bytes }),
+          });
+          setTimeout(pollOnce, 100);
+        });
+      });
+
+      async function sendScroll(delta) {
+        if (!activeId || !delta) return;
+        await fetch("/api/scroll", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: activeId, delta }),
+        }).catch(() => {});
+        pollOnce();
+      }
+
+      scrollUpBtn.addEventListener("click", () => sendScroll(10));
+      scrollDnBtn.addEventListener("click", () => sendScroll(-10));
+      scrollBotBtn.addEventListener("click", () => sendScroll(-999));
+
+      // Native 1-finger vertical touch-swipe scrolling on the terminal (natural iOS direction)
+      let touchLastY = 0;
+      let touchLastX = 0;
+      let touchAccumY = 0;
+      let touchLock = ""; // "" | "y" | "x"
+      let scrollBusy = false;
+      termWrap.addEventListener("touchstart", (e) => {
+        if (e.touches.length !== 1) return;
+        touchLastY = e.touches[0].clientY;
+        touchLastX = e.touches[0].clientX;
+        touchAccumY = 0;
+        touchLock = "";
+      }, { passive: true });
+      termWrap.addEventListener("touchmove", (e) => {
+        if (e.touches.length !== 1 || !activeId) return;
+        const y = e.touches[0].clientY;
+        const x = e.touches[0].clientX;
+        const dy = y - touchLastY;
+        const dx = x - touchLastX;
+        if (!touchLock && (Math.abs(dy) > 8 || Math.abs(dx) > 8)) {
+          touchLock = Math.abs(dy) >= Math.abs(dx) ? "y" : "x";
+        }
+        if (touchLock === "y") {
+          e.preventDefault();
+          touchAccumY += dy;
+          touchLastY = y;
+          touchLastX = x;
+          const step = 22;
+          if (!scrollBusy && Math.abs(touchAccumY) >= step) {
+            const lines = Math.trunc(touchAccumY / step) * 3;
+            touchAccumY = touchAccumY % step;
+            scrollBusy = true;
+            sendScroll(lines).finally(() => { scrollBusy = false; });
+          }
+        }
+      }, { passive: false });
+
+      // Also support desktop trackpad/mouse wheel over the terminal
+      termWrap.addEventListener("wheel", (e) => {
+        if (!activeId || Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
+        e.preventDefault();
+        const delta = e.deltaY < 0 ? 4 : -4;
+        sendScroll(delta);
+      }, { passive: false });
+      zoomBtn.addEventListener("click", () => {
+        termPre.classList.toggle("big");
+        zoomBtn.textContent = termPre.classList.contains("big") ? "A-" : "A+";
+      });
+
+      menuBtn.addEventListener("click", () => {
+        refreshSessions();
+        drawerBg.classList.add("open");
+      });
+      closeDrawerBtn.addEventListener("click", () => drawerBg.classList.remove("open"));
+      drawerBg.addEventListener("click", (e) => {
+        if (e.target === drawerBg) drawerBg.classList.remove("open");
+      });
+
+      async function doLogin() {
+        loginErr.textContent = "";
+        const r = await fetch("/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pin: pinInput.value.trim() }),
+        });
+        const j = await r.json();
+        if (j.ok) {
+          loginScreen.style.display = "none";
+          await refreshSessions();
+          await pollOnce();
+          startPolling();
+        } else {
+          loginErr.textContent = j.error || "Invalid PIN";
+        }
+      }
+
+      loginBtn.addEventListener("click", doLogin);
+      pinInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") doLogin();
+      });
+
+      function urlBase64ToUint8Array(base64String) {
+        const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+        const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+        const raw = atob(base64);
+        const out = new Uint8Array(raw.length);
+        for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+        return out;
+      }
+
+      async function enablePushNotifications() {
+        if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+          alert("No iPhone, adicione o Paty na Tela de Início (Compartilhar → Adicionar à Tela de Início) e abra por lá para ativar notificações!");
+          return;
+        }
+        try {
+          notifyBtn.textContent = "⏳";
+          const perm = await Notification.requestPermission();
+          if (perm !== "granted") {
+            notifyBtn.textContent = "🔕";
+            alert("Permissão de notificação negada nas configurações do iOS.");
+            return;
+          }
+          const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+          await navigator.serviceWorker.ready;
+          const keyRes = await fetch("/api/push/key").then((r) => r.json());
+          if (!keyRes.ok || !keyRes.publicKey) throw new Error("Failed to get VAPID key");
+          let sub = await reg.pushManager.getSubscription();
+          if (!sub) {
+            sub = await reg.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: urlBase64ToUint8Array(keyRes.publicKey),
+            });
+          }
+          const subRes = await fetch("/api/push/subscribe", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ subscription: sub.toJSON() }),
+          }).then((r) => r.json());
+          if (subRes.ok) {
+            notifyBtn.textContent = "🔔✓";
+            notifyBtn.style.borderColor = "#34d399";
+          } else {
+            throw new Error(subRes.error || "subscribe failed");
+          }
+        } catch (err) {
+          notifyBtn.textContent = "🔔";
+          alert("Push error: " + (err.message || err));
+        }
+      }
+
+      notifyBtn.addEventListener("click", enablePushNotifications);
+
+      if ("serviceWorker" in navigator) {
+        navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
+        navigator.serviceWorker.addEventListener("message", (ev) => {
+          if (ev.data && ev.data.type === "select_session" && ev.data.sessionId) {
+            selectSession(Number(ev.data.sessionId));
+          }
+        });
+      }
+
+      const urlSessionParam = Number(new URLSearchParams(location.search).get("session"));
+      if (Number.isFinite(urlSessionParam) && urlSessionParam > 0) {
+        activeId = urlSessionParam;
+      }
+
+      (async () => {
+        const me = await fetch("/api/me").then((r) => r.json()).catch(() => ({ authed: false }));
+        if (me.authed) {
+          loginScreen.style.display = "none";
+          await refreshSessions();
+          await pollOnce();
+          startPolling();
+        } else {
+          pinInput.focus();
+        }
+      })();
+    })();
+  </script>
+</body>
+</html>

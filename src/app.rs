@@ -9,7 +9,7 @@ use ratatui::layout::Rect;
 use crate::ai_stats::AiStats;
 use crate::ask::AskBox;
 use crate::browser::{self, BrowserView};
-use crate::copy_mode::CopyMode;
+use crate::copy_mode::{CopyMode, VisualMode};
 use crate::daemon::{DaemonClient, SessionSummary};
 use crate::git::{self, FileDiff, GitCache};
 use crate::issues::{self, IssueEntry, RepoEntry};
@@ -48,6 +48,7 @@ pub struct LayoutHit {
     pub sidebar_area: Rect,
     pub main_area: Rect,
     pub browser_inner: Option<Rect>,
+    pub ask_history: Option<Rect>,
     pub panes: Vec<(Rect, Rect, u32)>,
     pub rows: Vec<(u16, u16, SidebarRow)>,
 }
@@ -220,6 +221,7 @@ pub struct App {
     pub agent_modal: Option<AgentModal>,
     pub ask_box: Option<AskBox>,
     pub ask_rendered: Vec<Vec<char>>,
+    ask_drag_from: Option<(usize, usize)>,
     pub dictation: Option<Dictation>,
     pub speaker: Speaker,
     pub copy_mode: Option<CopyMode>,
@@ -271,6 +273,7 @@ impl App {
             agent_modal: None,
             ask_box: None,
             ask_rendered: Vec::new(),
+            ask_drag_from: None,
             dictation: None,
             speaker: Speaker::new(),
             copy_mode: None,
@@ -1438,6 +1441,12 @@ impl App {
                     std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
                 )
             });
+        if ask.is_busy() {
+            if !ask.input.trim().is_empty() {
+                self.notify_info("Ask is still answering — Ctrl+C cancels it".to_string());
+            }
+            return;
+        }
         let repo = issues::load_repo();
         ask.submit(name, path, repo);
     }
@@ -1457,6 +1466,11 @@ impl App {
         if self.selected_home && self.hit.main_area.contains(pos) {
             self.sync_home_ask();
             self.focus = Focus::Ask;
+            self.ask_drag_from = self
+                .hit
+                .ask_history
+                .filter(|area| area.contains(pos))
+                .map(|area| ((row - area.y) as usize, (col - area.x) as usize));
             return;
         }
         if let Some(inner) = self.hit.browser_inner
@@ -1527,6 +1541,20 @@ impl App {
         if self.palette.is_some() || self.keys_query.is_some() || self.diff_view.is_some() {
             return;
         }
+        if let Some(anchor) = self.ask_drag_from
+            && let Some(area) = self.hit.ask_history
+            && !self.ask_rendered.is_empty()
+        {
+            let cur_row = row.clamp(area.y, area.bottom().saturating_sub(1)) - area.y;
+            let cur_col = col.clamp(area.x, area.right().saturating_sub(1)) - area.x;
+            let mut cm = CopyMode::from_lines(self.ask_rendered.clone());
+            cm.visual = VisualMode::Char;
+            cm.anchor = anchor;
+            cm.row = cur_row as usize;
+            cm.col = cur_col as usize;
+            self.copy_mode = Some(cm);
+            return;
+        }
         let pos = ratatui::layout::Position::new(col, row);
         if let Some(inner) = self.hit.browser_inner
             && inner.contains(pos)
@@ -1556,6 +1584,15 @@ impl App {
 
     pub fn handle_mouse_up(&mut self, col: u16, row: u16) {
         if self.palette.is_some() || self.keys_query.is_some() || self.diff_view.is_some() {
+            return;
+        }
+        if self.ask_drag_from.take().is_some() {
+            if let Some(cm) = self.copy_mode.take_if(|cm| cm.term_id.is_none()) {
+                match cm.yank() {
+                    Ok(n) => self.notify_info(format!("copied {n} chars to clipboard")),
+                    Err(e) => self.notify_warn(e),
+                }
+            }
             return;
         }
         let pos = ratatui::layout::Position::new(col, row);

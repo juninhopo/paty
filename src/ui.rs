@@ -31,6 +31,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.hit.rows.clear();
     app.hit.panes.clear();
     app.hit.browser_inner = None;
+    app.hit.ask_history = None;
 
     let main_area = if app.sidebar_visible {
         let width = app.sidebar_width.min(body.width.saturating_sub(20));
@@ -702,6 +703,7 @@ fn draw_project_home(frame: &mut Frame, area: Rect, app: &mut App) {
     ])
     .areas(ask_inner);
 
+    app.hit.ask_history = Some(history_area);
     if let Some(ask) = &mut app.ask_box {
         let mut lines: Vec<Line> = Vec::new();
         if ask.turns.is_empty() {
@@ -710,13 +712,28 @@ fn draw_project_home(frame: &mut Frame, area: Rect, app: &mut App) {
                 Style::new().fg(TEXT_DIM),
             )));
         } else {
-            for turn in &ask.turns {
+            let badge = |label: &'static str, color: Color| {
+                Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(
+                        label,
+                        Style::new().fg(Color::Black).bg(color).add_modifier(Modifier::BOLD),
+                    ),
+                ])
+            };
+            for (i, turn) in ask.turns.iter().enumerate() {
+                if i > 0 {
+                    lines.push(Line::default());
+                }
                 match turn.role.as_str() {
                     "you" => {
-                        lines.push(Line::from(vec![
-                            Span::styled(" > ", Style::new().fg(TEXT_DIM)),
-                            Span::styled(turn.text.as_str(), Style::new().fg(ACCENT)),
-                        ]));
+                        lines.push(badge(" YOU ", ACCENT));
+                        for tl in turn.text.lines() {
+                            lines.push(Line::from(vec![
+                                Span::styled(" ▌ ", Style::new().fg(ACCENT)),
+                                Span::styled(tl, Style::new().fg(ACCENT)),
+                            ]));
+                        }
                     }
                     "error" => {
                         lines.push(Line::from(Span::styled(
@@ -725,6 +742,7 @@ fn draw_project_home(frame: &mut Frame, area: Rect, app: &mut App) {
                         )));
                     }
                     _ => {
+                        lines.push(badge(" ASK ", CYAN));
                         for tl in turn.text.lines() {
                             lines.push(Line::from(Span::styled(
                                 format!(" {tl}"),
@@ -801,6 +819,25 @@ fn draw_project_home(frame: &mut Frame, area: Rect, app: &mut App) {
                 .scroll((input_scroll, 0)),
             input_line,
         );
+    }
+
+    if let Some(secs) = app.ask_box.as_ref().and_then(|a| a.busy_secs()) {
+        const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let frame_char = FRAMES[(millis / 100) as usize % FRAMES.len()];
+        let busy = Line::from(vec![
+            Span::styled(
+                format!(" {frame_char} Answering · {} ", term::format_idle_age(secs)),
+                Style::new().fg(Color::Black).bg(WARN_COLOR).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Enter is blocked until it finishes · ", Style::new().fg(WARN_COLOR)),
+            Span::styled("<Ctrl+C>", Style::new().fg(ACCENT)),
+            Span::styled(" Cancel", Style::new().fg(TEXT_DIM)),
+        ]);
+        frame.render_widget(Paragraph::new(busy), hint_line);
+        return;
     }
 
     let hints = Line::from(vec![
@@ -2465,7 +2502,12 @@ fn terminal_status_line(
     } else {
         format!("{} ", term::format_idle_age(session.idle_secs))
     };
-    let prefix_len = if selected.is_some() { 6 } else { 7 };
+    let number = if is_browser {
+        String::new()
+    } else {
+        format!("{} ", session.id)
+    };
+    let prefix_len = if selected.is_some() { 6 } else { 7 } + number.chars().count();
     let max_title = row_width.saturating_sub(prefix_len + age.chars().count() + 1);
     let title = truncate_chars(raw_title, max_title);
 
@@ -2491,6 +2533,10 @@ fn terminal_status_line(
             Style::new().fg(TEXT_DIM).bg(bg),
         ));
     }
+    spans.push(Span::styled(
+        number,
+        Style::new().fg(CYAN).bg(bg).add_modifier(Modifier::BOLD),
+    ));
     spans.push(Span::styled(title, Style::new().fg(Color::White).bg(bg)));
     spans.push(Span::styled(pad, Style::new().bg(bg)));
     spans.push(Span::styled(age, Style::new().fg(TEXT_DIM).bg(bg)));

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +23,7 @@ pub struct AskBox {
     pub max_scroll: u16,
     pub follow_bottom: bool,
     pending: Option<Receiver<Result<String, String>>>,
+    started: Instant,
 }
 
 impl AskBox {
@@ -37,6 +39,7 @@ impl AskBox {
             max_scroll: 0,
             follow_bottom: true,
             pending: None,
+            started: Instant::now(),
         }
     }
 
@@ -84,6 +87,10 @@ impl AskBox {
 
     pub fn is_busy(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub fn busy_secs(&self) -> Option<u64> {
+        self.is_busy().then(|| self.started.elapsed().as_secs())
     }
 
     pub fn poll(&mut self) {
@@ -139,6 +146,7 @@ impl AskBox {
         let history: Vec<AskTurn> = self.turns.clone();
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
+        self.started = Instant::now();
 
         thread::spawn(move || {
             let prompt = build_prompt(&project_name, &project_path, issues_repo.as_deref(), &history);

@@ -1,5 +1,8 @@
+use std::collections::hash_map::DefaultHasher;
 use std::env;
+use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
+use std::num::NonZeroU16;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +15,8 @@ use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use serde::{Deserialize, Serialize};
+
+const RESIZE_REDRAW_WINDOW: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TermColor {
@@ -35,6 +40,8 @@ pub struct RunStyle {
     pub fg: TermColor,
     pub bg: TermColor,
     pub bold: bool,
+    #[serde(default)]
+    pub dim: bool,
     pub italic: bool,
     pub underline: bool,
 }
@@ -50,6 +57,9 @@ impl RunStyle {
         }
         if self.bold {
             style = style.add_modifier(Modifier::BOLD);
+        }
+        if self.dim {
+            style = style.add_modifier(Modifier::DIM);
         }
         if self.italic {
             style = style.add_modifier(Modifier::ITALIC);
@@ -83,10 +93,23 @@ pub struct TermFrame {
     pub graphics: Vec<GraphicChunk>,
 }
 
+struct TitleCallbacks {
+    osc_title: Arc<Mutex<String>>,
+}
+
+impl vt100::Callbacks for TitleCallbacks {
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        if let Ok(mut guard) = self.osc_title.lock() {
+            *guard = String::from_utf8_lossy(title).trim().to_string();
+        }
+    }
+}
+
 pub struct TerminalSession {
     default_title: String,
     custom_title: Option<String>,
-    parser: Arc<Mutex<vt100::Parser>>,
+    osc_title: Arc<Mutex<String>>,
+    parser: Arc<Mutex<vt100::Parser<TitleCallbacks>>>,
     graphics: Arc<Mutex<Vec<GraphicChunk>>>,
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
@@ -94,6 +117,7 @@ pub struct TerminalSession {
     alive: Arc<AtomicBool>,
     attention: Arc<AtomicBool>,
     last_activity: Arc<Mutex<Instant>>,
+    redraw_until: Arc<Mutex<Instant>>,
     size: (u16, u16),
 }
 
@@ -139,23 +163,37 @@ impl TerminalSession {
         let mut reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
         let writer = pair.master.take_writer().map_err(io::Error::other)?;
 
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 5000)));
+        let osc_title = Arc::new(Mutex::new(String::new()));
+        let nz_rows = NonZeroU16::new(rows).unwrap_or(NonZeroU16::MIN);
+        let nz_cols = NonZeroU16::new(cols).unwrap_or(NonZeroU16::MIN);
+        let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
+            nz_rows,
+            nz_cols,
+            5000,
+            TitleCallbacks {
+                osc_title: Arc::clone(&osc_title),
+            },
+        )));
         let graphics: Arc<Mutex<Vec<GraphicChunk>>> = Arc::new(Mutex::new(Vec::new()));
         let alive = Arc::new(AtomicBool::new(true));
         let attention = Arc::new(AtomicBool::new(false));
         let last_activity = Arc::new(Mutex::new(Instant::now()));
+        let redraw_until = Arc::new(Mutex::new(Instant::now()));
 
         let parser_bg = Arc::clone(&parser);
+        let osc_title_bg = Arc::clone(&osc_title);
         let graphics_bg = Arc::clone(&graphics);
         let alive_bg = Arc::clone(&alive);
         let attention_bg = Arc::clone(&attention);
         let activity_bg = Arc::clone(&last_activity);
+        let redraw_until_bg = Arc::clone(&redraw_until);
         let notify_title = title.clone();
         thread::spawn(move || {
             let mut buf = [0u8; 32768];
             let mut apc_acc: Vec<u8> = Vec::new();
             let mut apc_pos: (u16, u16) = (0, 0);
             let mut in_apc = false;
+            let mut last_screen: u64 = 0;
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
@@ -178,16 +216,29 @@ impl TerminalSession {
                                 g.push(seq);
                             }
                         }
-                        if let Ok(mut ts) = activity_bg.lock() {
-                            *ts = Instant::now();
+                        // TUIs repaint without changing a single cell (OpenCode redraws every
+                        // sibling session's tab strip), and a resize repaints everything.
+                        // Neither is the agent doing work.
+                        if let Some(screen) = screen_hash(&parser_bg) {
+                            let repainting = redraw_until_bg
+                                .lock()
+                                .map(|until| Instant::now() < *until)
+                                .unwrap_or(false);
+                            if screen != last_screen
+                                && !repainting
+                                && let Ok(mut ts) = activity_bg.lock()
+                            {
+                                *ts = Instant::now();
+                            }
+                            last_screen = screen;
                         }
                         if let Some(msg) = extract_attention_signal(chunk)
                             && !attention_bg.swap(true, Ordering::Relaxed)
                         {
-                            let chat_title = parser_bg
+                            let chat_title = osc_title_bg
                                 .lock()
                                 .ok()
-                                .map(|p| p.screen().title().trim().to_string())
+                                .map(|s| s.clone())
                                 .filter(|s| !s.is_empty());
                             send_os_notification(&notify_title, chat_title.as_deref(), msg.as_deref());
                         }
@@ -200,6 +251,7 @@ impl TerminalSession {
         Ok(Self {
             default_title: title,
             custom_title: None,
+            osc_title,
             parser,
             graphics,
             writer,
@@ -208,6 +260,7 @@ impl TerminalSession {
             alive,
             attention,
             last_activity,
+            redraw_until,
             size: (rows, cols),
         })
     }
@@ -217,14 +270,13 @@ impl TerminalSession {
             return custom.clone();
         }
         let is_browser = self.default_title.starts_with("🌐 ");
-        if let Ok(parser) = self.parser.lock() {
-            let osc_title = parser.screen().title().trim();
-            if !osc_title.is_empty() {
-                if is_browser && !osc_title.starts_with("🌐 ") {
-                    return format!("🌐 {osc_title}");
-                }
-                return osc_title.to_string();
+        if let Ok(osc) = self.osc_title.lock()
+            && !osc.is_empty()
+        {
+            if is_browser && !osc.starts_with("🌐 ") {
+                return format!("🌐 {osc}");
             }
+            return osc.clone();
         }
         self.default_title.clone()
     }
@@ -324,14 +376,14 @@ impl TerminalSession {
     pub fn scroll_up(&mut self, lines: usize) {
         if let Ok(mut p) = self.parser.lock() {
             let current = p.screen().scrollback();
-            p.set_scrollback(current.saturating_add(lines));
+            p.screen_mut().set_scrollback(current.saturating_add(lines));
         }
     }
 
     pub fn scroll_down(&mut self, lines: usize) {
         if let Ok(mut p) = self.parser.lock() {
             let current = p.screen().scrollback();
-            p.set_scrollback(current.saturating_sub(lines));
+            p.screen_mut().set_scrollback(current.saturating_sub(lines));
         }
     }
 
@@ -339,7 +391,7 @@ impl TerminalSession {
         if let Ok(mut p) = self.parser.lock()
             && p.screen().scrollback() > 0
         {
-            p.set_scrollback(0);
+            p.screen_mut().set_scrollback(0);
         }
     }
 
@@ -357,6 +409,9 @@ impl TerminalSession {
             return;
         }
         self.size = (rows, cols);
+        if let Ok(mut until) = self.redraw_until.lock() {
+            *until = Instant::now() + RESIZE_REDRAW_WINDOW;
+        }
         let pw = if pixel_width > 0 {
             pixel_width
         } else {
@@ -374,7 +429,9 @@ impl TerminalSession {
             pixel_height: ph,
         });
         if let Ok(mut p) = self.parser.lock() {
-            p.set_size(rows, cols);
+            let nz_rows = NonZeroU16::new(rows).unwrap_or(NonZeroU16::MIN);
+            let nz_cols = NonZeroU16::new(cols).unwrap_or(NonZeroU16::MIN);
+            p.set_size(nz_rows, nz_cols);
         }
     }
 
@@ -389,6 +446,8 @@ impl TerminalSession {
         };
         let screen = parser.screen();
         let (height, width) = screen.size();
+        let height = height.get();
+        let width = width.get();
         let mut rows = Vec::with_capacity(height as usize);
 
         for r in 0..height {
@@ -570,11 +629,22 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// `None` while the user is scrolled back: the visible rows are history then, not the live screen.
+fn screen_hash<C: vt100::Callbacks>(parser: &Arc<Mutex<vt100::Parser<C>>>) -> Option<u64> {
+    let parser = parser.lock().ok()?;
+    if parser.screen().scrollback() > 0 {
+        return None;
+    }
+    let mut hasher = DefaultHasher::new();
+    parser.screen().contents().hash(&mut hasher);
+    Some(hasher.finish())
+}
+
 /// Feeds non-APC bytes to `vt100::Parser` in order so each Kitty Graphics APC (`ESC _ G ... ESC \`)
 /// captures the exact `(row, col)` cursor position at the moment it was emitted.
-fn process_with_kitty_apc(
+fn process_with_kitty_apc<C: vt100::Callbacks>(
     chunk: &[u8],
-    parser: &Arc<Mutex<vt100::Parser>>,
+    parser: &Arc<Mutex<vt100::Parser<C>>>,
     in_apc: &mut bool,
     acc: &mut Vec<u8>,
     apc_pos: &mut (u16, u16),
@@ -636,6 +706,10 @@ fn process_with_kitty_apc(
 /// Returns `Some(optional_message)` when a terminal/agent requests attention via OSC 9/99/777 or BEL.
 fn extract_attention_signal(chunk: &[u8]) -> Option<Option<String>> {
     if let Some(msg) = extract_osc_body(chunk, b"\x1b]9;") {
+        // Ignore ConEmu / Ghostty / Claude Code OSC 9;4;... progress-bar sequences (e.g. "4;3;").
+        if msg == "4" || msg.starts_with("4;") {
+            return None;
+        }
         return Some(if msg.is_empty() { None } else { Some(msg) });
     }
     if let Some(msg) = extract_osc_body(chunk, b"\x1b]777;notify;") {
@@ -685,7 +759,16 @@ fn extract_osc_body(chunk: &[u8], prefix: &[u8]) -> Option<String> {
 fn send_os_notification(project: &str, chat_title: Option<&str>, message: Option<&str>) {
     let title = format!("paty · {project}");
     let subtitle = chat_title
-        .map(|s| s.trim_start_matches(['*', '●', '✓', ' ']).trim().to_string())
+        .map(|s| {
+            s.trim_start_matches(|c: char| {
+                matches!(
+                    c,
+                    '*' | '●' | '✓' | '✳' | '◐' | '◓' | '◑' | '◒' | ' '
+                ) || ('\u{2800}'..='\u{28ff}').contains(&c)
+            })
+            .trim()
+            .to_string()
+        })
         .filter(|s| !s.is_empty() && s != project)
         .unwrap_or_default();
     let body = message
@@ -778,6 +861,7 @@ fn extract_style(cell: &vt100::Cell) -> RunStyle {
         fg,
         bg,
         bold: cell.bold(),
+        dim: cell.dim(),
         italic: cell.italic(),
         underline: cell.underline(),
     }
