@@ -20,6 +20,7 @@ const DAEMON_SOCK = path.join(CONFIG_DIR, "daemon.sock");
 const PATY_BIN = process.env.PATY_BIN || "paty";
 const AUTH_FILE = path.join(CONFIG_DIR, "mobile-auth.json");
 const SUBS_FILE = path.join(CONFIG_DIR, "mobile-push-subs.json");
+const TAGS_FILE = path.join(CONFIG_DIR, "tags.json");
 const INDEX_HTML_PATH = path.join(__dirname, "index.html");
 const SW_JS_PATH = path.join(__dirname, "sw.js");
 const ICON_SVG_PATH = path.join(__dirname, "icon.svg");
@@ -204,6 +205,45 @@ const MANIFEST_JSON = JSON.stringify({
   ],
 });
 
+function applyTagLayout(sessions) {
+  let layouts = {};
+  try {
+    layouts = JSON.parse(fs.readFileSync(TAGS_FILE, "utf8"));
+  } catch {
+    return sessions.map((s) => ({ ...s, tag: null }));
+  }
+  const projectOrder = new Map();
+  const slot = new Map();
+  const untaggedEnd = new Map();
+  for (const [dir, items] of Object.entries(layouts)) {
+    let tag = null;
+    let firstTagAt = null;
+    (Array.isArray(items) ? items : []).forEach((item, i) => {
+      if (item && item.tag) {
+        tag = item.tag.name;
+        if (firstTagAt === null) firstTagAt = i;
+      } else if (item && typeof item.term === "number") {
+        slot.set(item.term, { pos: i, tag });
+      }
+    });
+    untaggedEnd.set(dir, firstTagAt === null ? Infinity : firstTagAt - 0.5);
+  }
+  return sessions
+    .map((s, i) => {
+      if (!projectOrder.has(s.path)) projectOrder.set(s.path, i);
+      const known = slot.get(s.id);
+      return {
+        ...s,
+        tag: known ? known.tag : null,
+        _proj: projectOrder.get(s.path),
+        _pos: known ? known.pos : (untaggedEnd.get(s.path) ?? Infinity),
+        _i: i,
+      };
+    })
+    .sort((a, b) => a._proj - b._proj || a._pos - b._pos || a._i - b._i)
+    .map(({ _proj, _pos, _i, ...s }) => s);
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${HOST}:${PORT}`);
   const p = url.pathname;
@@ -326,10 +366,12 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && p === "/api/sessions") {
       const resp = await daemonCall("List");
-      const sessions = (resp.Sessions || []).map((s) => ({
-        ...s,
-        project: path.basename(s.path || ""),
-      }));
+      const sessions = applyTagLayout(
+        (resp.Sessions || []).map((s) => ({
+          ...s,
+          project: path.basename(s.path || ""),
+        })),
+      );
       sendJson(res, 200, { ok: true, sessions });
       return;
     }

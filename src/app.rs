@@ -10,6 +10,7 @@ use crate::ai_stats::AiStats;
 use crate::ask::AskBox;
 use crate::browser::{self, BrowserView};
 use crate::copy_mode::{CopyMode, VisualMode};
+use crate::tags;
 use crate::translate::TranslateView;
 use crate::daemon::{DaemonClient, SessionSummary};
 use crate::git::{self, FileDiff, GitCache};
@@ -41,6 +42,7 @@ pub enum SidebarRow {
     ProjectHome(usize),
     Project(usize),
     Terminal { project_idx: usize, term_id: u32 },
+    Tag { project_idx: usize, tag_idx: usize },
     Browser { project_idx: usize, browser_id: u32 },
 }
 
@@ -205,7 +207,8 @@ pub struct App {
     pub git: GitCache,
     pub daemon: DaemonClient,
     pub sessions: Vec<SessionSummary>,
-    pub term_order: std::collections::HashMap<PathBuf, Vec<u32>>,
+    pub layouts: tags::Layouts,
+    selected_tag: Option<(PathBuf, usize)>,
     pub frames: std::collections::HashMap<u32, TermFrame>,
     pub split_panes: bool,
     pub sidebar_visible: bool,
@@ -256,7 +259,8 @@ impl App {
             git: GitCache::new(),
             daemon,
             sessions: Vec::new(),
-            term_order: std::collections::HashMap::new(),
+            layouts: tags::load(),
+            selected_tag: None,
             frames: std::collections::HashMap::new(),
             split_panes: false,
             sidebar_visible: true,
@@ -428,7 +432,8 @@ impl App {
     pub fn sessions_for_project(&self, path: &Path) -> Vec<&SessionSummary> {
         let mut list: Vec<&SessionSummary> =
             self.sessions.iter().filter(|s| s.path == path).collect();
-        if let Some(order) = self.term_order.get(path) {
+        if self.layouts.contains_key(path) {
+            let order = tags::term_ids(&self.project_items(path));
             list.sort_by_key(|s| {
                 order
                     .iter()
@@ -437,6 +442,52 @@ impl App {
             });
         }
         list
+    }
+
+    pub fn project_items(&self, path: &Path) -> Vec<tags::Item> {
+        let live: Vec<u32> = self
+            .sessions
+            .iter()
+            .filter(|s| s.path == path)
+            .map(|s| s.id)
+            .collect();
+        let saved = self.layouts.get(path).map(Vec::as_slice).unwrap_or(&[]);
+        tags::normalized(saved, &live)
+    }
+
+    fn update_items<R>(&mut self, path: &Path, change: impl FnOnce(&mut Vec<tags::Item>) -> R) -> R {
+        let mut items = self.project_items(path);
+        let result = change(&mut items);
+        self.layouts.insert(path.to_path_buf(), items);
+        tags::save(&self.layouts);
+        result
+    }
+
+    fn selected_tag_idx(&self) -> Option<(PathBuf, usize)> {
+        let (path, idx) = self.selected_tag.as_ref()?;
+        let project = self.selected_project()?;
+        (!self.selected_home
+            && self.selected_term_id.is_none()
+            && self.selected_browser_id.is_none()
+            && &project.path == path
+            && *idx < tags::tag_count(&self.project_items(path)))
+        .then(|| (path.clone(), *idx))
+    }
+
+    pub fn open_tag_prompt(&mut self) {
+        self.open_palette();
+        self.run_command(CommandId::TagTerminal);
+    }
+
+    fn remove_selected_tag(&mut self) -> bool {
+        let Some((path, idx)) = self.selected_tag_idx() else {
+            return false;
+        };
+        if let Some(name) = self.update_items(&path, |items| tags::remove_tag(items, idx)) {
+            self.notify_info(format!("tag {name} removed, its terminals were kept"));
+        }
+        self.selected_tag = None;
+        true
     }
 
     pub fn browsers_for_project(&self, path: &Path) -> Vec<&BrowserView> {
@@ -457,11 +508,26 @@ impl App {
             rows.push(SidebarRow::ProjectHome(idx));
             rows.push(SidebarRow::Project(idx));
             if !self.collapsed.contains(&project.path) {
-                for s in self.sessions_for_project(&project.path) {
-                    rows.push(SidebarRow::Terminal {
-                        project_idx: idx,
-                        term_id: s.id,
-                    });
+                let mut tag_idx = 0;
+                let mut hidden = false;
+                for item in self.project_items(&project.path) {
+                    match item {
+                        tags::Item::Tag { collapsed, .. } => {
+                            rows.push(SidebarRow::Tag {
+                                project_idx: idx,
+                                tag_idx,
+                            });
+                            tag_idx += 1;
+                            hidden = collapsed;
+                        }
+                        tags::Item::Term(term_id) if !hidden => {
+                            rows.push(SidebarRow::Terminal {
+                                project_idx: idx,
+                                term_id,
+                            });
+                        }
+                        tags::Item::Term(_) => {}
+                    }
                 }
                 for b in self.browsers_for_project(&project.path) {
                     rows.push(SidebarRow::Browser {
@@ -490,13 +556,32 @@ impl App {
                 project_idx: self.selected,
                 term_id: id,
             })
+        } else if let Some((_, tag_idx)) = self.selected_tag_idx() {
+            Some(SidebarRow::Tag {
+                project_idx: self.selected,
+                tag_idx,
+            })
         } else {
             Some(SidebarRow::Project(self.selected))
         }
     }
 
     fn apply_row(&mut self, row: SidebarRow) {
+        self.selected_tag = None;
         match row {
+            SidebarRow::Tag {
+                project_idx,
+                tag_idx,
+            } => {
+                self.selected = project_idx;
+                self.selected_home = false;
+                self.selected_term_id = None;
+                self.selected_browser_id = None;
+                self.selected_tag = self
+                    .projects
+                    .get(project_idx)
+                    .map(|p| (p.path.clone(), tag_idx));
+            }
             SidebarRow::ProjectHome(idx) => {
                 self.selected = idx;
                 self.selected_home = true;
@@ -580,6 +665,10 @@ impl App {
     }
 
     pub fn open_or_focus_terminal(&mut self) {
+        if let Some((path, idx)) = self.selected_tag_idx() {
+            self.update_items(&path, |items| tags::set_collapsed(items, idx, None));
+            return;
+        }
         if self.selected_home {
             self.sync_home_ask();
             self.focus = Focus::Ask;
@@ -618,6 +707,12 @@ impl App {
             format!("{} {}", project.name, count + 1)
         };
         let (rows, cols) = self.default_pane_size;
+        let items = self.project_items(&path);
+        let tag = self
+            .selected_tag_idx()
+            .map(|(_, idx)| idx)
+            .or_else(|| self.selected_term_id.and_then(|id| tags::tag_of(&items, id)))
+            .and_then(|idx| tags::tag_name(&items, idx));
 
         match self.daemon.new_terminal(&path, title, rows, cols) {
             Ok(id) => {
@@ -625,6 +720,9 @@ impl App {
                 self.selected_term_id = Some(id);
                 self.focus = Focus::Terminal;
                 self.refresh_sessions();
+                if let Some(name) = tag {
+                    self.update_items(&path, |items| tags::assign(items, Some(id), &name));
+                }
             }
             Err(err) => {
                 self.toast = Some(Toast::warn(format!("terminal failed: {err}")));
@@ -655,6 +753,14 @@ impl App {
             .iter()
             .find(|s| s.id == id)
             .map(|s| (s.path.clone(), s.title.clone()));
+        let neighbor = saved.as_ref().and_then(|(path, _)| {
+            let siblings = self.sessions_for_project(path);
+            let pos = siblings.iter().position(|s| s.id == id)?;
+            siblings
+                .get(pos + 1)
+                .or_else(|| pos.checked_sub(1).and_then(|prev| siblings.get(prev)))
+                .map(|s| s.id)
+        });
         match self.daemon.close(id) {
             Ok(()) => {
                 if let Some(entry) = saved {
@@ -663,7 +769,7 @@ impl App {
                         self.closed_history.remove(0);
                     }
                 }
-                self.selected_term_id = None;
+                self.selected_term_id = neighbor;
                 self.focus = Focus::Sidebar;
                 self.notify_info("terminal closed (Cmd+Shift+T to revive)");
                 self.refresh_sessions();
@@ -829,6 +935,9 @@ impl App {
             self.confirm = Some(ConfirmAction::CloseBrowser {
                 title: b.title.clone(),
             });
+            return;
+        }
+        if self.remove_selected_tag() {
             return;
         }
         if let Some(s) = self.active_session() {
@@ -1001,6 +1110,10 @@ impl App {
     }
 
     pub fn toggle_collapse_selected(&mut self) {
+        if let Some((path, idx)) = self.selected_tag_idx() {
+            self.update_items(&path, |items| tags::set_collapsed(items, idx, None));
+            return;
+        }
         if let Some(path) = self.selected_project().map(|p| p.path.clone()) {
             if !self.collapsed.remove(&path) {
                 self.collapsed.insert(path);
@@ -1010,6 +1123,10 @@ impl App {
     }
 
     pub fn set_collapsed_selected(&mut self, collapsed: bool) {
+        if let Some((path, idx)) = self.selected_tag_idx() {
+            self.update_items(&path, |items| tags::set_collapsed(items, idx, Some(collapsed)));
+            return;
+        }
         if let Some(path) = self.selected_project().map(|p| p.path.clone()) {
             if collapsed {
                 self.collapsed.insert(path);
@@ -1021,20 +1138,16 @@ impl App {
     }
 
     pub fn move_down(&mut self) {
+        if let Some((path, idx)) = self.selected_tag_idx() {
+            if let Some(new_idx) = self.update_items(&path, |items| tags::move_tag(items, idx, true)) {
+                self.selected_tag = Some((path, new_idx));
+            }
+            return;
+        }
         if let Some(term_id) = self.selected_term_id
             && let Some(path) = self.selected_project().map(|p| p.path.clone())
         {
-            let mut ids: Vec<u32> = self
-                .sessions_for_project(&path)
-                .into_iter()
-                .map(|s| s.id)
-                .collect();
-            if let Some(pos) = ids.iter().position(|&id| id == term_id)
-                && pos + 1 < ids.len()
-            {
-                ids.swap(pos, pos + 1);
-                self.term_order.insert(path, ids);
-            }
+            self.update_items(&path, |items| tags::move_term(items, term_id, true));
             return;
         }
         if self.selected + 1 < self.projects.len() {
@@ -1045,20 +1158,16 @@ impl App {
     }
 
     pub fn move_up(&mut self) {
+        if let Some((path, idx)) = self.selected_tag_idx() {
+            if let Some(new_idx) = self.update_items(&path, |items| tags::move_tag(items, idx, false)) {
+                self.selected_tag = Some((path, new_idx));
+            }
+            return;
+        }
         if let Some(term_id) = self.selected_term_id
             && let Some(path) = self.selected_project().map(|p| p.path.clone())
         {
-            let mut ids: Vec<u32> = self
-                .sessions_for_project(&path)
-                .into_iter()
-                .map(|s| s.id)
-                .collect();
-            if let Some(pos) = ids.iter().position(|&id| id == term_id)
-                && pos > 0
-            {
-                ids.swap(pos, pos - 1);
-                self.term_order.insert(path, ids);
-            }
+            self.update_items(&path, |items| tags::move_term(items, term_id, false));
             return;
         }
         if self.selected > 0 && self.selected < self.projects.len() {
@@ -1735,6 +1844,15 @@ impl App {
             Some(SidebarRow::Terminal { .. }) => {
                 self.run_command(CommandId::RenameTerminal);
             }
+            Some(SidebarRow::Tag { tag_idx, .. }) => {
+                let name = self
+                    .selected_project()
+                    .and_then(|p| tags::tag_name(&self.project_items(&p.path), tag_idx))
+                    .unwrap_or_default();
+                if let Some(palette) = &mut self.palette {
+                    palette.start_prompt(PromptKind::RenameTag, "Tag name", name);
+                }
+            }
             Some(SidebarRow::Project(_) | SidebarRow::ProjectHome(_)) => {
                 self.run_command(CommandId::RenameProject);
             }
@@ -1773,6 +1891,18 @@ impl App {
             CommandId::CloseTerminal => {
                 self.palette = None;
                 self.prompt_close_selected_terminal();
+            }
+            CommandId::TagTerminal => {
+                if self.selected_project().is_none() {
+                    self.palette = None;
+                    self.toast = Some(Toast::warn("no project selected"));
+                } else if let Some(palette) = &mut self.palette {
+                    palette.start_prompt(
+                        PromptKind::AssignTag,
+                        "Tag name (existing or new)",
+                        String::new(),
+                    );
+                }
             }
             CommandId::RenameTerminal => {
                 let current = self.active_session().map(|s| s.title.clone());
@@ -2067,6 +2197,41 @@ impl App {
             }
             PromptKind::OpenBrowser => {
                 self.launch_browser_url(&value);
+            }
+            PromptKind::AssignTag => {
+                let name = value.trim().to_string();
+                let Some(path) = self.selected_project().map(|p| p.path.clone()) else {
+                    return;
+                };
+                if name.is_empty() {
+                    self.toast = Some(Toast::warn("tag name cannot be empty"));
+                    return;
+                }
+                let term = match self.current_row() {
+                    Some(SidebarRow::Terminal { term_id, .. }) => Some(term_id),
+                    _ => None,
+                };
+                let idx = self.update_items(&path, |items| tags::assign(items, term, &name));
+                self.collapsed.remove(&path);
+                if term.is_none() {
+                    self.selected_home = false;
+                    self.selected_term_id = None;
+                    self.selected_browser_id = None;
+                    self.selected_tag = Some((path, idx));
+                    self.toast = Some(Toast::info(format!("tag {name} created")));
+                } else {
+                    self.toast = Some(Toast::info(format!("moved to tag {name}")));
+                }
+            }
+            PromptKind::RenameTag => {
+                let name = value.trim().to_string();
+                if name.is_empty() {
+                    self.toast = Some(Toast::warn("tag name cannot be empty"));
+                    return;
+                }
+                if let Some((path, idx)) = self.selected_tag_idx() {
+                    self.update_items(&path, |items| tags::rename_tag(items, idx, &name));
+                }
             }
             PromptKind::RenameTerminal => {
                 let trimmed = value.trim();

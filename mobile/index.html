@@ -277,6 +277,13 @@
       color: var(--blue);
       padding: 4px 8px;
     }
+    .tag-head {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--accent);
+      padding: 8px 8px 4px;
+    }
+    .sess-item.tagged { margin-left: 14px; }
     .sess-item {
       display: flex;
       align-items: center;
@@ -761,6 +768,7 @@
         return sp;
       }
 
+      const foldedTags = new Set();
       function renderDrawer() {
         const grouped = new Map();
         for (const s of sessions) {
@@ -776,9 +784,31 @@
           hdr.className = "proj-name";
           hdr.textContent = proj;
           grp.appendChild(hdr);
+          let lastTag = null;
           for (const s of list) {
+            const tag = s.tag || null;
+            if (tag && tag !== lastTag) {
+              const key = `${proj}/${tag}`;
+              const members = list.filter((x) => x.tag === tag);
+              const folded = foldedTags.has(key);
+              const th = document.createElement("div");
+              th.className = "tag-head";
+              const attn = members.some((x) => x.needs_attention);
+              const busy = members.some((x) => x.busy);
+              const mark = folded && attn ? " !" : folded && busy ? " ●" : "";
+              th.textContent = `${folded ? "▸" : "▾"} # ${tag} · ${members.length}${mark}`;
+              th.addEventListener("click", () => {
+                if (foldedTags.has(key)) foldedTags.delete(key);
+                else foldedTags.add(key);
+                renderDrawer();
+              });
+              grp.appendChild(th);
+            }
+            lastTag = tag;
+            if (tag && foldedTags.has(`${proj}/${tag}`)) continue;
             const row = document.createElement("div");
             row.className = s.id === activeId ? "sess-item active" : "sess-item";
+            if (tag) row.classList.add("tagged");
             const dot = document.createElement("span");
             dot.className = s.needs_attention ? "dot attn" : s.busy ? "dot busy" : "dot";
             const title = document.createElement("span");

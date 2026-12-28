@@ -13,6 +13,7 @@ mod orphan_agents;
 mod palette;
 mod skills;
 mod store;
+mod tags;
 mod term;
 mod toast;
 mod translate;
@@ -570,6 +571,8 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Char('l'), m) if m.contains(KeyModifiers::CONTROL) => {
             app.open_or_focus_terminal();
         }
+        (KeyCode::Char('T'), _) => app.open_tag_prompt(),
+        (KeyCode::Char('t'), m) if m.contains(KeyModifiers::SHIFT) => app.open_tag_prompt(),
         (KeyCode::Char('t'), _) => app.open_translate(),
         (KeyCode::Char('L'), _) => app.open_log(),
         (KeyCode::Char('l'), m) if m.contains(KeyModifiers::SHIFT) => app.open_log(),
@@ -740,8 +743,10 @@ fn handle_translate_key(app: &mut App, key: KeyEvent) {
         KeyCode::Tab => translate.cycle_direction(),
         KeyCode::Up => translate.select_newer(),
         KeyCode::Down => translate.select_older(),
-        KeyCode::Char('p' | 'k') if ctrl => translate.select_newer(),
-        KeyCode::Char('n' | 'j') if ctrl => translate.select_older(),
+        KeyCode::Char('p' | 'k') if ctrl => translate.scroll_by(-2),
+        KeyCode::Char('n' | 'j') if ctrl => translate.scroll_by(2),
+        KeyCode::PageUp => translate.scroll_by(-12),
+        KeyCode::PageDown => translate.scroll_by(12),
         KeyCode::Char('y') if ctrl => app.copy_selected_translation(),
         KeyCode::Char('d') if ctrl => translate.delete_selected(),
         KeyCode::Char('u') if ctrl => translate.input.clear(),

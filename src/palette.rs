@@ -27,6 +27,7 @@ pub enum CommandId {
     ConfigureIssuesRepo,
     OpenAsk,
     OpenTranslate,
+    TagTerminal,
     OpenBrowser,
     SearchSkills,
     SwitchAgent,
@@ -88,6 +89,11 @@ const TERMINAL_COMMANDS: &[SubCommand] = &[
         id: CommandId::RenameTerminal,
         label: "Rename...",
         shortcut: "r",
+    },
+    SubCommand {
+        id: CommandId::TagTerminal,
+        label: "Tag... (move into a tag or create one)",
+        shortcut: "T",
     },
     SubCommand {
         id: CommandId::CloseTerminal,
@@ -409,6 +415,8 @@ pub enum PromptKind {
     RenameTerminal,
     NewWorktree,
     OpenBrowser,
+    AssignTag,
+    RenameTag,
 }
 
 pub enum PaletteMode {

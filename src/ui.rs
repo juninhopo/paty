@@ -7,6 +7,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 use crate::app::{App, Focus, SidebarRow};
 use crate::daemon::SessionSummary;
 use crate::palette::{GROUPS, GroupKind, Palette, PaletteMode};
+use crate::tags;
 use crate::term;
 use crate::toast::{Toast, ToastLevel};
 
@@ -59,7 +60,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_confirm(frame, frame.area(), action);
     } else if let Some(palette) = &app.palette {
         draw_palette(frame, frame.area(), app, palette);
-    } else if let Some(translate) = &app.translate {
+    } else if let Some(translate) = &mut app.translate {
         draw_translate(frame, frame.area(), translate);
     } else if let Some(brief) = &app.brief_view {
         draw_brief(frame, frame.area(), brief);
@@ -273,25 +274,62 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
         }
 
         if !is_collapsed {
-            for session in proj_sessions {
-                let term_row = SidebarRow::Terminal {
-                    project_idx: idx,
-                    term_id: session.id,
+            let items = app.project_items(&project.path);
+            let mut tag_idx = 0;
+            let mut in_tag = false;
+            let mut hidden = false;
+            for (pos, item) in items.iter().enumerate() {
+                let (row, line) = match item {
+                    tags::Item::Tag { name, collapsed } => {
+                        let row = SidebarRow::Tag {
+                            project_idx: idx,
+                            tag_idx,
+                        };
+                        tag_idx += 1;
+                        in_tag = true;
+                        hidden = *collapsed;
+                        let members: Vec<&SessionSummary> = items[pos + 1..]
+                            .iter()
+                            .map_while(|i| match i {
+                                tags::Item::Term(id) => Some(*id),
+                                tags::Item::Tag { .. } => None,
+                            })
+                            .filter_map(|id| proj_sessions.iter().find(|s| s.id == id).copied())
+                            .collect();
+                        let line = tag_line(
+                            name,
+                            *collapsed,
+                            members.len(),
+                            members.iter().any(|s| s.needs_attention),
+                            members.iter().any(|s| s.busy),
+                            row_width,
+                            (current == Some(row)).then_some(color),
+                        );
+                        (row, line)
+                    }
+                    tags::Item::Term(_) if hidden => continue,
+                    tags::Item::Term(id) => {
+                        let Some(session) = proj_sessions.iter().find(|s| s.id == *id) else {
+                            continue;
+                        };
+                        let row = SidebarRow::Terminal {
+                            project_idx: idx,
+                            term_id: session.id,
+                        };
+                        let line = terminal_status_line(
+                            session,
+                            row_width,
+                            (current == Some(row)).then_some((color, SELECT_BG)),
+                            if in_tag { 2 } else { 0 },
+                        );
+                        (row, line)
+                    }
                 };
-                let term_selected = current == Some(term_row);
                 let t_start = lines.len() as u16;
-                lines.push(terminal_status_line(
-                    session,
-                    row_width,
-                    if term_selected {
-                        Some((color, SELECT_BG))
-                    } else {
-                        None
-                    },
-                ));
+                lines.push(line);
                 let t_end = lines.len() as u16;
-                raw_rows.push((t_start, t_end, term_row));
-                if term_selected {
+                raw_rows.push((t_start, t_end, row));
+                if current == Some(row) {
                     selected_span = Some((t_start, t_end));
                 }
             }
@@ -1424,7 +1462,7 @@ fn draw_brief(frame: &mut Frame, root: Rect, brief: &crate::app::BriefView) {
     );
 }
 
-fn draw_translate(frame: &mut Frame, root: Rect, view: &crate::translate::TranslateView) {
+fn draw_translate(frame: &mut Frame, root: Rect, view: &mut crate::translate::TranslateView) {
     let width = 100.min(root.width.saturating_sub(4));
     let height = 32.min(root.height.saturating_sub(2));
     let area = Rect {
@@ -1451,7 +1489,7 @@ fn draw_translate(frame: &mut Frame, root: Rect, view: &crate::translate::Transl
         )
         .title_bottom(
             Line::from(Span::styled(
-                " <ENTER> Translate / copy selected · ↑↓ History · Ctrl+Y Copy · Ctrl+D Delete · <ESC> Close ",
+                " <ENTER> Translate / copy · ↑↓ Select · Ctrl+J/K Scroll · Ctrl+Y Copy · Ctrl+D Delete · <ESC> Close ",
                 Style::new().fg(TEXT_DIM),
             ))
             .right_aligned(),
@@ -1525,48 +1563,45 @@ fn draw_translate(frame: &mut Frame, root: Rect, view: &crate::translate::Transl
         status_area,
     );
 
-    let hist_w = history_area.width.max(1) as usize;
+    let text_w = (history_area.width as usize).saturating_sub(4);
     let now = crate::translate::now_secs();
     let mut lines: Vec<Line> = Vec::new();
-    let mut rows = 0u16;
     let mut selected_rows = (0u16, 0u16);
     for (i, entry) in view.history.iter().enumerate() {
         let selected = i == view.selected;
-        let start = rows;
+        let start = lines.len() as u16;
         let bar = if selected { " ▌ " } else { "   " };
+        let row = |text: String, color: Color| {
+            Line::from(vec![
+                Span::styled(bar, Style::new().fg(ACCENT)),
+                Span::styled(text, Style::new().fg(color)),
+            ])
+        };
         let age = term::format_idle_age(now.saturating_sub(entry.at));
         let target = if entry.target.is_empty() {
             String::new()
         } else {
             format!(" · → {}", entry.target)
         };
-        let mut entry_lines = vec![Line::from(vec![
+        lines.push(Line::from(vec![
             Span::styled(bar, Style::new().fg(ACCENT)),
-            Span::styled(format!("{age} ago{target}"), Style::new().fg(TEXT_DIM)),
-        ])];
-        for l in entry.source.lines() {
-            entry_lines.push(Line::from(vec![
-                Span::styled(bar, Style::new().fg(ACCENT)),
-                Span::styled(l.to_string(), Style::new().fg(TEXT_DIM)),
-            ]));
+            Span::styled(
+                format!("{age} ago{target}"),
+                Style::new().fg(WARN_COLOR).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        for text in crate::translate::wrap_indented(&entry.source, text_w) {
+            lines.push(row(text, TEXT_DIM));
         }
-        for l in entry.text.lines() {
-            entry_lines.push(Line::from(vec![
-                Span::styled(bar, Style::new().fg(ACCENT)),
-                Span::styled(
-                    l.to_string(),
-                    Style::new().fg(if selected { Color::White } else { CYAN }),
-                ),
-            ]));
-        }
-        entry_lines.push(Line::default());
-        for l in &entry_lines {
-            rows += l.width().max(1).div_ceil(hist_w) as u16;
+        lines.push(row(String::new(), TEXT_DIM));
+        for text in crate::translate::wrap_indented(&entry.text, text_w) {
+            lines.push(row(text, Color::White));
         }
         if selected {
-            selected_rows = (start, rows);
+            selected_rows = (start, lines.len() as u16);
         }
-        lines.extend(entry_lines);
+        lines.push(Line::default());
+        lines.push(Line::default());
     }
     if lines.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -1574,17 +1609,15 @@ fn draw_translate(frame: &mut Frame, root: Rect, view: &crate::translate::Transl
             Style::new().fg(TEXT_DIM),
         )));
     }
-    let scroll = if selected_rows.1 > history_area.height {
-        (selected_rows.1 - history_area.height).min(selected_rows.0)
-    } else {
-        0
-    };
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
-        history_area,
-    );
+    let max_scroll = (lines.len() as u16).saturating_sub(history_area.height);
+    if view.reveal_selected {
+        view.reveal_selected = false;
+        if selected_rows.0 < view.scroll || selected_rows.1 > view.scroll + history_area.height {
+            view.scroll = selected_rows.0;
+        }
+    }
+    view.scroll = view.scroll.min(max_scroll);
+    frame.render_widget(Paragraph::new(lines).scroll((view.scroll, 0)), history_area);
 }
 
 fn draw_browser_fallback(frame: &mut Frame, root: Rect, url: &str) {
@@ -2464,6 +2497,7 @@ fn draw_keys(frame: &mut Frame, root: Rect, query: &str) {
         ("Ctrl+Y / Ctrl+R", "Ask: yank reply / read aloud"),
         ("S", "Search local agent skills"),
         ("t", "Translate text and browse translation history"),
+        ("T", "Tag: move the selected terminal into a tag, or create a tag"),
         ("L", "Open internal event log"),
         ("Ctrl+A / Ctrl+H/L", "Swap focus (sidebar ↔ panes)"),
         ("Ctrl+Q", "Toggle sidebar"),
@@ -2652,6 +2686,7 @@ fn terminal_status_line(
     session: &SessionSummary,
     row_width: usize,
     selected: Option<(Color, Color)>,
+    indent: usize,
 ) -> Line<'static> {
     let bg = selected.map(|(_, b)| b).unwrap_or(Color::Reset);
     let is_browser = session.title.starts_with("🌐 ");
@@ -2673,7 +2708,7 @@ fn terminal_status_line(
     } else {
         format!("{} ", session.id)
     };
-    let prefix_len = if selected.is_some() { 6 } else { 7 } + number.chars().count();
+    let prefix_len = if selected.is_some() { 6 } else { 7 } + indent + number.chars().count();
     let max_title = row_width.saturating_sub(prefix_len + age.chars().count() + 1);
     let title = truncate_chars(raw_title, max_title);
 
@@ -2687,6 +2722,7 @@ fn terminal_status_line(
     } else {
         spans.push(Span::styled("    ", Style::new().bg(bg)));
     }
+    spans.push(Span::styled(" ".repeat(indent), Style::new().bg(bg)));
     if is_browser {
         spans.push(Span::styled("  🌐 ", Style::new().fg(CYAN).bg(bg)));
     } else {
@@ -2706,6 +2742,54 @@ fn terminal_status_line(
     spans.push(Span::styled(title, Style::new().fg(Color::White).bg(bg)));
     spans.push(Span::styled(pad, Style::new().bg(bg)));
     spans.push(Span::styled(age, Style::new().fg(TEXT_DIM).bg(bg)));
+    Line::from(spans)
+}
+
+fn tag_line(
+    name: &str,
+    collapsed: bool,
+    count: usize,
+    attention: bool,
+    busy: bool,
+    row_width: usize,
+    selected: Option<Color>,
+) -> Line<'static> {
+    let bg = if selected.is_some() { SELECT_BG } else { Color::Reset };
+    let caret = if collapsed { "▸" } else { "▾" };
+    let (mark, mark_color) = if !collapsed {
+        ("", TEXT_DIM)
+    } else if attention {
+        ("! ", WARN_COLOR)
+    } else if busy {
+        ("● ", OK_COLOR)
+    } else {
+        ("", TEXT_DIM)
+    };
+    let count_text = format!("{count} ");
+    let prefix_len = if selected.is_some() { 3 } else { 4 } + 4;
+    let max_name = row_width.saturating_sub(prefix_len + mark.chars().count() + count_text.chars().count() + 1);
+    let label = truncate_chars(name, max_name);
+    let used = prefix_len + label.chars().count() + mark.chars().count() + count_text.chars().count();
+    let pad = " ".repeat(row_width.saturating_sub(used));
+
+    let mut spans = Vec::new();
+    if let Some(bar_color) = selected {
+        spans.push(Span::styled("▌", Style::new().fg(bar_color).bg(bg)));
+        spans.push(Span::styled("  ", Style::new().bg(bg)));
+    } else {
+        spans.push(Span::styled("    ", Style::new().bg(bg)));
+    }
+    spans.push(Span::styled(format!("{caret} # "), Style::new().fg(CYAN).bg(bg)));
+    spans.push(Span::styled(
+        label,
+        Style::new().fg(CYAN).bg(bg).add_modifier(Modifier::BOLD),
+    ));
+    spans.push(Span::styled(pad, Style::new().bg(bg)));
+    spans.push(Span::styled(
+        mark,
+        Style::new().fg(mark_color).bg(bg).add_modifier(Modifier::BOLD),
+    ));
+    spans.push(Span::styled(count_text, Style::new().fg(TEXT_DIM).bg(bg)));
     Line::from(spans)
 }
 
