@@ -286,6 +286,16 @@
       font-size: 15px;
       color: var(--accent);
     }
+    .sess-search {
+      margin: 8px 8px 0;
+      padding: 10px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--fg);
+      font-size: 16px;
+    }
+    .sess-empty { padding: 14px 10px; color: #94a3b8; font-size: 13px; }
     .drawer-list {
       flex: 1;
       overflow-y: auto;
@@ -428,6 +438,7 @@
           <button class="btn" id="closeDrawerBtn" type="button">✕</button>
         </div>
       </div>
+      <input class="sess-search" id="sessSearch" type="search" placeholder="Find: title, tag, project or thread link" autocomplete="off" autocapitalize="off" spellcheck="false" />
       <div class="drawer-list" id="drawerList"></div>
     </div>
   </div>
@@ -807,9 +818,31 @@
       }
 
       const foldedTags = new Set();
+      // SESSION-MATCH-BEGIN
+      // Slack writes one thread as .../p1700000000123456 and as
+      // ?thread_ts=1700000000.123456, so compare timestamps, not text.
+      function messageIds(text) {
+        return (String(text).replace(/(\d)\.(?=\d)/g, "$1").match(/\d{15,}/g) || []);
+      }
+      function sessionMatches(s, query) {
+        const q = query.trim();
+        if (!q) return true;
+        const wanted = messageIds(q);
+        if (s.link && wanted.length && messageIds(s.link).some((id) => wanted.includes(id))) return true;
+        const hay = [s.project, s.title, s.id, s.tag || "", s.link || ""].join(" ").toLowerCase();
+        return q.toLowerCase().split(/\s+/).every((t) => hay.includes(t));
+      }
+      // SESSION-MATCH-END
+
+      const sessSearch = document.getElementById("sessSearch");
+      sessSearch.addEventListener("input", () => renderDrawer());
+
       function renderDrawer() {
+        const query = sessSearch.value;
+        const searching = query.trim() !== "";
+        const shown = sessions.filter((s) => sessionMatches(s, query));
         const grouped = new Map();
-        for (const s of sessions) {
+        for (const s of shown) {
           const p = s.project || "other";
           if (!grouped.has(p)) grouped.set(p, []);
           grouped.get(p).push(s);
@@ -828,7 +861,7 @@
             if (tag && tag !== lastTag) {
               const key = `${proj}/${tag}`;
               const members = list.filter((x) => x.tag === tag);
-              const folded = foldedTags.has(key);
+              const folded = !searching && foldedTags.has(key);
               const th = document.createElement("div");
               th.className = "tag-head";
               const attn = members.some((x) => x.needs_attention);
@@ -843,7 +876,7 @@
               grp.appendChild(th);
             }
             lastTag = tag;
-            if (tag && foldedTags.has(`${proj}/${tag}`)) continue;
+            if (!searching && tag && foldedTags.has(`${proj}/${tag}`)) continue;
             const row = document.createElement("div");
             row.className = s.id === activeId ? "sess-item active" : "sess-item";
             if (tag) row.classList.add("tagged");
@@ -867,6 +900,12 @@
             grp.appendChild(row);
           }
           frag.appendChild(grp);
+        }
+        if (!shown.length) {
+          const empty = document.createElement("div");
+          empty.className = "sess-empty";
+          empty.textContent = "No session matches.";
+          frag.appendChild(empty);
         }
         drawerList.replaceChildren(frag);
       }
