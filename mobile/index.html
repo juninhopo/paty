@@ -48,6 +48,29 @@
       background: var(--panel);
       border-bottom: 1px solid var(--border);
     }
+    .link-bar {
+      flex: 0 0 auto;
+      display: none;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 12px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      color: var(--blue);
+      font-size: 12px;
+      text-decoration: none;
+    }
+    .link-bar.on { display: flex; }
+    .link-bar span {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      text-decoration: underline;
+    }
+    .link-bar b { flex: 0 0 auto; color: var(--fg); }
+    .sess-link { flex: 0 0 auto; color: var(--blue); font-weight: 700; }
     .btn {
       background: var(--card);
       border: 1px solid var(--border);
@@ -369,6 +392,7 @@
       <button class="btn" id="scrollDnBtn" type="button">▼</button>
       <button class="btn" id="scrollBotBtn" type="button">⤓</button>
     </div>
+    <a class="link-bar" id="linkBar" target="_blank" rel="noopener noreferrer"><span id="linkText"></span><b>Open ↗</b></a>
 
     <div class="term-wrap" id="termWrap">
       <pre class="term-pre" id="termPre">Connecting to Paty daemon...</pre>
@@ -768,6 +792,20 @@
         return sp;
       }
 
+      const linkBar = document.getElementById("linkBar");
+      const linkText = document.getElementById("linkText");
+      function renderLinkBar() {
+        const s = sessions.find((x) => x.id === activeId);
+        const url = s && s.link;
+        linkBar.classList.toggle("on", !!url);
+        if (url) {
+          linkBar.href = url;
+          linkText.textContent = url.replace(/^https?:\/\//, "");
+        } else {
+          linkBar.removeAttribute("href");
+        }
+      }
+
       const foldedTags = new Set();
       function renderDrawer() {
         const grouped = new Map();
@@ -816,6 +854,12 @@
             title.textContent = s.title || `Session ${s.id}`;
             row.appendChild(dot);
             row.appendChild(title);
+            if (s.link) {
+              const mark = document.createElement("span");
+              mark.className = "sess-link";
+              mark.textContent = "↗";
+              row.appendChild(mark);
+            }
             row.addEventListener("click", () => {
               selectSession(s.id);
               drawerBg.classList.remove("open");
@@ -834,6 +878,7 @@
         if (s) {
           projLabel.textContent = s.project || "PATY";
           sessLabel.textContent = s.title || `Session ${s.id}`;
+          renderLinkBar();
           fetch("/api/ack", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -868,6 +913,7 @@
             }
           }
           renderDrawer();
+          renderLinkBar();
         }
         return true;
       }

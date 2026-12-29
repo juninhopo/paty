@@ -30,6 +30,7 @@ pub enum CommandId {
     TagTerminal,
     LinkTerminal,
     OpenTerminalLink,
+    FindSession,
     OpenBrowser,
     SearchSkills,
     SwitchAgent,
@@ -96,6 +97,11 @@ const TERMINAL_COMMANDS: &[SubCommand] = &[
         id: CommandId::TagTerminal,
         label: "Tag... (move into a tag or create one)",
         shortcut: "T",
+    },
+    SubCommand {
+        id: CommandId::FindSession,
+        label: "Find... (by title, tag, project or linked thread)",
+        shortcut: "/",
     },
     SubCommand {
         id: CommandId::OpenTerminalLink,
@@ -430,6 +436,7 @@ pub enum PromptKind {
     AssignTag,
     RenameTag,
     LinkTerminal,
+    FindSession,
 }
 
 pub enum PaletteMode {

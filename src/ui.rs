@@ -1322,6 +1322,64 @@ fn draw_palette(frame: &mut Frame, root: Rect, app: &App, palette: &Palette) {
                     Span::styled(" Normal/Back", Style::new().fg(TEXT_DIM)),
                 ]);
                 frame.render_widget(Paragraph::new(hints), footer_area);
+            } else if *kind == crate::palette::PromptKind::FindSession {
+                let found = app.find_sessions(&value);
+                let row_w = prompt_inner.width as usize;
+                let mut rows = Vec::new();
+                if found.is_empty() {
+                    rows.push(Line::from(Span::styled(
+                        " No session matches.",
+                        Style::new().fg(TEXT_DIM),
+                    )));
+                }
+                for (idx, hit) in found.iter().enumerate() {
+                    let is_sel = idx == (*selected).min(found.len() - 1);
+                    let bg = if is_sel { SELECT_BG } else { Color::Reset };
+                    let place = match &hit.tag {
+                        Some(tag) => format!(" {} › #{tag} › ", hit.project),
+                        None => format!(" {} › ", hit.project),
+                    };
+                    let link = hit
+                        .link
+                        .as_deref()
+                        .map(|url| {
+                            let short = url.trim_start_matches("https://").trim_start_matches("http://");
+                            format!("  ↗ {short}")
+                        })
+                        .unwrap_or_default();
+                    let head = format!("{} {}", hit.id, hit.title);
+                    let fixed = 1 + place.chars().count();
+                    let head = truncate_chars(&head, row_w.saturating_sub(fixed + 12).max(12));
+                    let used = fixed + head.chars().count();
+                    let link = truncate_chars(&link, row_w.saturating_sub(used));
+                    let pad = " ".repeat(row_w.saturating_sub(used + link.chars().count()));
+                    rows.push(Line::from(vec![
+                        Span::styled(if is_sel { "▌" } else { " " }, Style::new().fg(ACCENT).bg(bg)),
+                        Span::styled(place, Style::new().fg(TEXT_DIM).bg(bg)),
+                        Span::styled(
+                            head,
+                            Style::new()
+                                .fg(Color::White)
+                                .bg(bg)
+                                .add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() }),
+                        ),
+                        Span::styled(link, Style::new().fg(CYAN).bg(bg)),
+                        Span::styled(pad, Style::new().bg(bg)),
+                    ]));
+                }
+                let scroll = (*selected as u16).saturating_sub(prompt_inner.height.saturating_sub(2));
+                frame.render_widget(Paragraph::new(rows).scroll((scroll, 0)), prompt_inner);
+
+                draw_vim_input(frame, input_area, &format!(" {title} "), input, "<ENTER> Go");
+
+                let hints = Line::from(vec![
+                    Span::styled(" <↓↑>", Style::new().fg(ACCENT)),
+                    Span::styled(" Move · ", Style::new().fg(TEXT_DIM)),
+                    Span::styled("<ENTER>", Style::new().fg(ACCENT)),
+                    Span::styled(" Go to session · ", Style::new().fg(TEXT_DIM)),
+                    Span::styled("paste a Slack thread link to find its chat", Style::new().fg(TEXT_DIM)),
+                ]);
+                frame.render_widget(Paragraph::new(hints), footer_area);
             } else {
                 frame.render_widget(
                     Paragraph::new(Span::styled(
@@ -1357,7 +1415,7 @@ fn draw_confirm(frame: &mut Frame, root: Rect, action: &crate::app::ConfirmActio
         ConfirmAction::CloseTerminal { title } => (
             " Close Terminal ",
             format!("Close terminal `{title}`?"),
-            "The running process inside it will be terminated (Cmd+Shift+T to revive).".to_string(),
+            "The running process inside it will be terminated (u reopens the terminal).".to_string(),
         ),
         ConfirmAction::CloseBrowser { title } => (
             " Close Browser ",
@@ -2510,8 +2568,8 @@ fn draw_keys(frame: &mut Frame, root: Rect, query: &str) {
         ("n", "New terminal in project"),
         ("r", "Rename selected project / terminal"),
         ("p", "Toggle side-by-side panes"),
-        ("x / Cmd+Shift+T", "Close terminal / revive closed"),
-        ("d / u", "Remove project ([Y]es/[N]o) / undo"),
+        ("x / u", "Close terminal / reopen it (resumes its Claude conversation when found)"),
+        ("d / u", "Remove project ([Y]es/[N]o) / undo the last removal or close"),
         ("D / B", "Git diff panel / Brief all sessions"),
         ("I", "Open personal issues"),
         ("o", "Open URL in embedded browser"),
@@ -2523,6 +2581,7 @@ fn draw_keys(frame: &mut Frame, root: Rect, query: &str) {
         ("S", "Search local agent skills"),
         ("t", "Translate text and browse translation history"),
         ("T", "Tag: move the selected terminal into a tag, or create a tag"),
+        ("/", "Find a session by title, tag, project or linked thread (paste the Slack link)"),
         ("f", "Open the link attached to the selected terminal (asks for one if none)"),
         ("F", "Link: attach, change or remove the terminal's URL (e.g. a Slack thread)"),
         ("L", "Open internal event log"),

@@ -573,7 +573,7 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
             app.prompt_remove_selected_project();
         }
         (KeyCode::Char('u'), m) if !m.contains(KeyModifiers::CONTROL) => {
-            app.undo_remove_project();
+            app.undo();
         }
         (KeyCode::Char(' '), _) => app.toggle_collapse_selected(),
         (KeyCode::Char('l'), m) if m.contains(KeyModifiers::CONTROL) => {
@@ -598,7 +598,8 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
             app.keys_query = Some(String::new());
         }
         (KeyCode::Char('a'), m) if m.contains(KeyModifiers::CONTROL) => app.swap_focus(),
-        (KeyCode::Char('m'), _) | (KeyCode::Char('/'), _) => app.open_palette(),
+        (KeyCode::Char('/'), _) => app.open_find_session(),
+        (KeyCode::Char('m'), _) => app.open_palette(),
         (KeyCode::Char('k'), m) if m.contains(KeyModifiers::CONTROL) => app.open_palette(),
         (KeyCode::Char('J'), _) => app.move_down(),
         (KeyCode::Char('j'), m) if m.contains(KeyModifiers::SHIFT) => app.move_down(),
@@ -1594,6 +1595,31 @@ fn handle_palette_key(app: &mut App, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
     if mode_tag == 2 {
+        let step = match key.code {
+            KeyCode::Down => Some(1),
+            KeyCode::Up => Some(-1),
+            KeyCode::Char('n' | 'j') if ctrl => Some(1),
+            KeyCode::Char('p' | 'k') if ctrl => Some(-1),
+            _ => None,
+        };
+        let find_query = match app.palette.as_ref().map(|p| &p.mode) {
+            Some(PaletteMode::Prompt {
+                kind: palette::PromptKind::FindSession,
+                input,
+                ..
+            }) => Some(input.text()),
+            _ => None,
+        };
+        if let (Some(step), Some(query)) = (step, find_query) {
+            let len = app.find_sessions(&query).len() as i32;
+            if len > 0
+                && let Some(palette) = &mut app.palette
+                && let PaletteMode::Prompt { selected, .. } = &mut palette.mode
+            {
+                *selected = (*selected as i32 + step).rem_euclid(len) as usize;
+            }
+            return;
+        }
         match key.code {
             KeyCode::Down => {
                 if let Some(palette) = &mut app.palette

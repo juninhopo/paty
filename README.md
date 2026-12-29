@@ -46,7 +46,7 @@ voice dictation, personal issues, and a built-in assistant — written from scra
 ## Features
 
 ### Workspace & Terminals
-- **Multiple terminals per project &amp; side-by-side panes:** open additional terminals with `n`, toggle side-by-side panes with `p`, close with `x`, and reopen the last closed terminal with `Cmd+Shift+T`.
+- **Multiple terminals per project &amp; side-by-side panes:** open additional terminals with `n`, toggle side-by-side panes with `p`, close with `x`, and reopen the last closed terminal with `u` (or `Cmd+Shift+T`); it comes back with its title, tag and link, and resumes its Claude Code conversation when one ended with it.
 - **Mouse &amp; TUI passthrough:** click projects/panes, forward mouse clicks, drags, and wheel scroll to full-screen TUIs (OpenCode, Claude Code, vim), scroll 5,000 lines of shell history, and `Cmd+Click` any URL.
 - **Attention alerts:** shows `!` in the sidebar and sends a native OS notification (with chat title and optional `terminal-notifier` support on macOS) when an agent waits for input.
 - **Status bar telemetry:** live CPU, RAM, and auto-hooked Claude Code model, effort, context usage, and 5h/7d rate limits.
@@ -118,12 +118,13 @@ paty stop                                      # stop the background daemon and 
 | `n` | New terminal in selected project |
 | `r` | Rename selected project or terminal |
 | `p` | Toggle side-by-side panes |
-| `x` / `Cmd+Shift+T` | Close terminal or browser / revive last closed terminal |
+| `x` / `u` | Close terminal or browser / undo: reopen the last closed terminal (also `Cmd+Shift+T`) or restore the last removed project, whichever was most recent |
 | `d` / `u` | Remove project from sidebar (`[Y]es/[N]o`, keeps terminals alive) / multi-level undo |
 | `=` / `+` / `>` or `-` / `<` | Grow / shrink sidebar (persisted) |
 | `Ctrl+A` / `Ctrl+H` / `Ctrl+L` | Swap focus (sidebar ↔ panes) |
 | `Ctrl+Q` | Toggle sidebar visibility |
 | `Cmd+K` / `Ctrl+K` / `m` | Open command palette |
+| `/` | Find a session by title, tag, project or linked thread: paste a Slack thread link and it finds the chat it is attached to, even when the link was copied from a reply |
 | `?` | Show keybindings |
 | `q` | Detach (keep terminals running in background) |
 

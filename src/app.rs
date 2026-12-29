@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
@@ -45,6 +46,24 @@ pub enum SidebarRow {
     Terminal { project_idx: usize, term_id: u32 },
     Tag { project_idx: usize, tag_idx: usize },
     Browser { project_idx: usize, browser_id: u32 },
+}
+
+pub struct FoundSession {
+    pub id: u32,
+    pub path: PathBuf,
+    pub project: String,
+    pub title: String,
+    pub tag: Option<String>,
+    pub link: Option<String>,
+}
+
+pub struct ClosedTerminal {
+    pub path: PathBuf,
+    pub title: String,
+    pub tag: Option<String>,
+    pub link: Option<String>,
+    pub closed_at: SystemTime,
+    pub at: Instant,
 }
 
 #[derive(Default)]
@@ -236,10 +255,10 @@ pub struct App {
     pub brief_view: Option<BriefView>,
     pub translate: Option<TranslateView>,
     pub confirm: Option<ConfirmAction>,
-    pub closed_history: Vec<(PathBuf, String)>,
+    pub closed_history: Vec<ClosedTerminal>,
     pub log: EventLog,
     pub log_view_scroll: Option<u16>,
-    pub removed_history: Vec<(usize, Project)>,
+    pub removed_history: Vec<(usize, Project, Instant)>,
     pub keys_query: Option<String>,
     pub toast: Option<Toast>,
     pub should_quit: bool,
@@ -481,6 +500,65 @@ impl App {
     pub fn link_for(&self, id: u32) -> Option<&str> {
         let session = self.sessions.iter().find(|s| s.id == id)?;
         links::get(&self.links, id, &session.path)
+    }
+
+    pub fn find_sessions(&self, query: &str) -> Vec<FoundSession> {
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        let mut found = Vec::new();
+        for project in &self.projects {
+            let items = self.project_items(&project.path);
+            for session in self.sessions_for_project(&project.path) {
+                let tag = tags::tag_of(&items, session.id).and_then(|i| tags::tag_name(&items, i));
+                let link = self.link_for(session.id).map(str::to_string);
+                let haystack = format!(
+                    "{} {} {} {} {}",
+                    project.name,
+                    session.title,
+                    session.id,
+                    tag.as_deref().unwrap_or(""),
+                    link.as_deref().unwrap_or("")
+                )
+                .to_lowercase();
+                let by_thread = link.as_deref().is_some_and(|url| links::same_thread(url, query));
+                if by_thread || terms.iter().all(|t| haystack.contains(t)) {
+                    found.push(FoundSession {
+                        id: session.id,
+                        path: project.path.clone(),
+                        project: project.name.clone(),
+                        title: session.title.clone(),
+                        tag,
+                        link,
+                    });
+                }
+            }
+        }
+        found
+    }
+
+    pub fn open_find_session(&mut self) {
+        self.open_palette();
+        self.run_command(CommandId::FindSession);
+    }
+
+    fn jump_to_session(&mut self, found: &FoundSession) {
+        let Some(idx) = self.projects.iter().position(|p| p.path == found.path) else {
+            return;
+        };
+        self.selected = idx;
+        self.collapsed.remove(&found.path);
+        let items = self.project_items(&found.path);
+        if let Some(tag_idx) = tags::tag_of(&items, found.id) {
+            self.update_items(&found.path, |items| tags::set_collapsed(items, tag_idx, Some(false)));
+        }
+        self.selected_home = false;
+        self.selected_tag = None;
+        self.selected_browser_id = None;
+        self.selected_term_id = Some(found.id);
+        self.focus = Focus::Sidebar;
+        self.daemon.ack(found.id);
     }
 
     pub fn open_selected_link(&mut self) {
@@ -773,13 +851,19 @@ impl App {
             self.toast = Some(Toast::warn("no open terminal here"));
             return;
         };
-        let saved = self
-            .sessions
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| (s.path.clone(), s.title.clone()));
-        let neighbor = saved.as_ref().and_then(|(path, _)| {
-            let siblings = self.sessions_for_project(path);
+        let saved = self.sessions.iter().find(|s| s.id == id).map(|s| {
+            let items = self.project_items(&s.path);
+            ClosedTerminal {
+                path: s.path.clone(),
+                title: s.title.clone(),
+                tag: tags::tag_of(&items, id).and_then(|idx| tags::tag_name(&items, idx)),
+                link: self.link_for(id).map(str::to_string),
+                closed_at: SystemTime::now(),
+                at: Instant::now(),
+            }
+        });
+        let neighbor = saved.as_ref().and_then(|closed| {
+            let siblings = self.sessions_for_project(&closed.path);
             let pos = siblings.iter().position(|s| s.id == id)?;
             siblings
                 .get(pos + 1)
@@ -796,7 +880,10 @@ impl App {
                 }
                 self.selected_term_id = neighbor;
                 self.focus = Focus::Sidebar;
-                self.notify_info("terminal closed (Cmd+Shift+T to revive)");
+                if self.links.remove(&id).is_some() {
+                    links::save(&self.links);
+                }
+                self.notify_info("terminal closed — press u to reopen it");
                 self.refresh_sessions();
             }
             Err(err) => {
@@ -806,14 +893,27 @@ impl App {
     }
 
     pub fn revive_last_terminal(&mut self) {
-        let Some((path, title)) = self.closed_history.pop() else {
+        let Some(closed) = self.closed_history.pop() else {
             self.notify_warn("no closed terminal to revive");
             return;
         };
+        let ClosedTerminal { path, title, tag, link, closed_at, .. } = closed;
         let (rows, cols) = self.default_pane_size;
         match self.daemon.new_terminal(&path, title.clone(), rows, cols) {
             Ok(id) => {
                 let _ = self.daemon.rename(id, title.clone());
+                if let Some(name) = tag {
+                    self.update_items(&path, |items| tags::assign(items, Some(id), &name));
+                }
+                if let Some(url) = link {
+                    self.links.insert(id, links::Link { url, path: path.clone() });
+                    links::save(&self.links);
+                }
+                let resumed = claude_session_ended_at(&path, closed_at);
+                if let Some(session) = &resumed {
+                    self.daemon
+                        .input(id, format!("claude --resume {session}\r").into_bytes());
+                }
                 if let Some(idx) = self.projects.iter().position(|p| p.path == path) {
                     self.selected = idx;
                 }
@@ -823,7 +923,10 @@ impl App {
                 self.selected_term_id = Some(id);
                 self.focus = Focus::Terminal;
                 self.refresh_sessions();
-                self.notify_info(format!("revived {title}"));
+                self.notify_info(match resumed {
+                    Some(_) => format!("reopened {title} and resumed its Claude conversation"),
+                    None => format!("reopened {title} as a new shell (the old process is gone)"),
+                });
             }
             Err(err) => self.notify_warn(format!("revive failed: {err}")),
         }
@@ -1028,7 +1131,7 @@ impl App {
             let removed = self.projects.remove(idx);
             let name = removed.name.clone();
             self.collapsed.remove(&removed.path);
-            self.removed_history.push((idx, removed));
+            self.removed_history.push((idx, removed, Instant::now()));
             if self.removed_history.len() > 20 {
                 self.removed_history.remove(0);
             }
@@ -1044,8 +1147,18 @@ impl App {
         }
     }
 
+    pub fn undo(&mut self) {
+        let closed = self.closed_history.last().map(|c| c.at);
+        let removed = self.removed_history.last().map(|r| r.2);
+        if closed.is_some() && closed > removed {
+            self.revive_last_terminal();
+        } else {
+            self.undo_remove_project();
+        }
+    }
+
     pub fn undo_remove_project(&mut self) {
-        let Some((idx, project)) = self.removed_history.pop() else {
+        let Some((idx, project, _)) = self.removed_history.pop() else {
             self.notify_warn("nothing to undo");
             return;
         };
@@ -1939,6 +2052,15 @@ impl App {
                     );
                 }
             }
+            CommandId::FindSession => {
+                if let Some(palette) = &mut self.palette {
+                    palette.start_prompt(
+                        PromptKind::FindSession,
+                        "Find session (title, tag, project or thread link)",
+                        String::new(),
+                    );
+                }
+            }
             CommandId::OpenTerminalLink => {
                 self.palette = None;
                 self.open_selected_link();
@@ -2289,6 +2411,13 @@ impl App {
                     self.update_items(&path, |items| tags::rename_tag(items, idx, &name));
                 }
             }
+            PromptKind::FindSession => {
+                let found = self.find_sessions(&value);
+                match found.get(selected.min(found.len().saturating_sub(1))) {
+                    Some(hit) => self.jump_to_session(hit),
+                    None => self.toast = Some(Toast::warn("no session matches")),
+                }
+            }
             PromptKind::LinkTerminal => {
                 let Some(session) = self.active_session() else {
                     return;
@@ -2369,6 +2498,33 @@ fn url_short_host(url: &str) -> String {
         .trim_start_matches("https://")
         .trim_start_matches("http://");
     stripped.split('/').next().unwrap_or(stripped).to_string()
+}
+
+// Claude Code touches its transcript when it exits, so the one whose last
+// write matches the close is the conversation that was in that terminal.
+// Returns nothing when more than one matches, rather than guess.
+fn claude_session_ended_at(path: &Path, closed_at: SystemTime) -> Option<String> {
+    let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let slug: String = real
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let home = std::env::var_os("HOME")?;
+    let dir = PathBuf::from(home).join(".claude").join("projects").join(slug);
+    let from = closed_at.checked_sub(Duration::from_secs(1))?;
+    let until = closed_at + Duration::from_secs(4);
+    let mut matches = std::fs::read_dir(dir).ok()?.flatten().filter_map(|entry| {
+        let file = entry.path();
+        if file.extension()? != "jsonl" {
+            return None;
+        }
+        let modified = entry.metadata().ok()?.modified().ok()?;
+        (modified >= from && modified <= until)
+            .then(|| file.file_stem().map(|s| s.to_string_lossy().into_owned()))?
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
 }
 
 fn open_url_in_browser(url: &str) {

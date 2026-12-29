@@ -21,6 +21,7 @@ const PATY_BIN = process.env.PATY_BIN || "paty";
 const AUTH_FILE = path.join(CONFIG_DIR, "mobile-auth.json");
 const SUBS_FILE = path.join(CONFIG_DIR, "mobile-push-subs.json");
 const TAGS_FILE = path.join(CONFIG_DIR, "tags.json");
+const LINKS_FILE = path.join(CONFIG_DIR, "links.json");
 const INDEX_HTML_PATH = path.join(__dirname, "index.html");
 const SW_JS_PATH = path.join(__dirname, "sw.js");
 const ICON_SVG_PATH = path.join(__dirname, "icon.svg");
@@ -205,6 +206,18 @@ const MANIFEST_JSON = JSON.stringify({
   ],
 });
 
+function applyLinks(sessions) {
+  let links = {};
+  try {
+    links = JSON.parse(fs.readFileSync(LINKS_FILE, "utf8"));
+  } catch {}
+  return sessions.map((s) => {
+    const link = links[String(s.id)];
+    const ok = link && link.path === s.path && /^[a-z][a-z0-9+.-]*:\/\//i.test(link.url || "");
+    return { ...s, link: ok ? link.url : null };
+  });
+}
+
 function applyTagLayout(sessions) {
   let layouts = {};
   try {
@@ -366,11 +379,13 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && p === "/api/sessions") {
       const resp = await daemonCall("List");
-      const sessions = applyTagLayout(
-        (resp.Sessions || []).map((s) => ({
-          ...s,
-          project: path.basename(s.path || ""),
-        })),
+      const sessions = applyLinks(
+        applyTagLayout(
+          (resp.Sessions || []).map((s) => ({
+            ...s,
+            project: path.basename(s.path || ""),
+          })),
+        ),
       );
       sendJson(res, 200, { ok: true, sessions });
       return;

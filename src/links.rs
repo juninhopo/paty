@@ -35,6 +35,37 @@ pub fn get<'a>(links: &'a Links, id: u32, path: &Path) -> Option<&'a str> {
         .map(|link| link.url.as_str())
 }
 
+// Slack writes the same thread as .../p1700000000123456 and as
+// ?thread_ts=1700000000.123456, so compare the timestamps, not the text.
+fn message_ids(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut ids = Vec::new();
+    let mut run = String::new();
+    for (i, c) in chars.iter().enumerate() {
+        let between_digits = *c == '.'
+            && i > 0
+            && chars[i - 1].is_ascii_digit()
+            && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
+        if c.is_ascii_digit() {
+            run.push(*c);
+        } else if !between_digits {
+            if run.len() >= 15 {
+                ids.push(std::mem::take(&mut run));
+            }
+            run.clear();
+        }
+    }
+    if run.len() >= 15 {
+        ids.push(run);
+    }
+    ids
+}
+
+pub fn same_thread(url: &str, query: &str) -> bool {
+    let wanted = message_ids(query);
+    !wanted.is_empty() && message_ids(url).iter().any(|id| wanted.contains(id))
+}
+
 pub fn load() -> Links {
     fs::read_to_string(config_file("links.json"))
         .ok()
@@ -63,6 +94,16 @@ mod tests {
         assert_eq!(normalize("slack://channel?id=C1").as_deref(), Some("slack://channel?id=C1"));
         assert_eq!(normalize(""), None);
         assert_eq!(normalize("two words"), None);
+    }
+
+    #[test]
+    fn same_thread_matches_the_other_slack_url_shapes() {
+        let saved = "https://acme.slack.com/archives/C0123/p1700000000123456";
+        assert!(same_thread(saved, "https://acme.slack.com/archives/C0123/p1700000000123456?thread_ts=1700000000.123456&cid=C0123"));
+        assert!(same_thread(saved, "https://acme.slack.com/archives/C0123/p1700000999000111?thread_ts=1700000000.123456"));
+        assert!(same_thread(saved, "1700000000.123456"));
+        assert!(!same_thread(saved, "https://acme.slack.com/archives/C0123/p1700000999000111"));
+        assert!(!same_thread(saved, "C0123"));
     }
 
     #[test]
