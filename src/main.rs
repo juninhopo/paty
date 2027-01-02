@@ -56,7 +56,7 @@ fn main() -> io::Result<()> {
 
     if args.first().map(String::as_str) == Some("restart") {
         daemon::DaemonClient::stop_if_running(true)?;
-        let restored = daemon::DaemonClient::connect_or_spawn()?.list().len();
+        let restored = daemon::DaemonClient::connect_or_spawn()?.list().unwrap_or_default().len();
         println!("paty daemon restarted with {restored} terminals");
         return Ok(());
     }
@@ -94,7 +94,8 @@ fn main() -> io::Result<()> {
     if args.first().map(String::as_str) == Some("list") {
         let projects = store::load();
         let sessions = daemon::DaemonClient::connect_or_spawn()
-            .map(|mut c| c.list())
+            .ok()
+            .and_then(|mut c| c.list())
             .unwrap_or_default();
         for p in &projects {
             println!("project: {} ({})", p.name, p.path.display());

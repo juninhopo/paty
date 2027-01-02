@@ -228,6 +228,7 @@ pub struct App {
     pub git: GitCache,
     pub daemon: DaemonClient,
     pub sessions: Vec<SessionSummary>,
+    daemon_lost: bool,
     pub layouts: tags::Layouts,
     pub links: links::Links,
     selected_tag: Option<(PathBuf, usize)>,
@@ -281,6 +282,7 @@ impl App {
             git: GitCache::new(),
             daemon,
             sessions: Vec::new(),
+            daemon_lost: false,
             layouts: tags::load(),
             links: links::load(),
             selected_tag: None,
@@ -380,7 +382,9 @@ impl App {
     }
 
     fn refresh_sessions(&mut self) {
-        self.sessions = self.daemon.list();
+        let listed = self.daemon.list();
+        self.daemon_lost = listed.is_none();
+        self.sessions = listed.unwrap_or_default();
 
         if let Some(id) = self.selected_term_id
             && !self.sessions.iter().any(|s| s.id == id)
@@ -479,7 +483,11 @@ impl App {
     }
 
     fn update_items<R>(&mut self, path: &Path, change: impl FnOnce(&mut Vec<tags::Item>) -> R) -> R {
-        let mut items = self.project_items(path);
+        let mut items = if self.daemon_lost {
+            self.layouts.get(path).cloned().unwrap_or_default()
+        } else {
+            self.project_items(path)
+        };
         let result = change(&mut items);
         self.layouts.insert(path.to_path_buf(), items);
         tags::save(&self.layouts);

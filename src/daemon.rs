@@ -641,10 +641,15 @@ impl DaemonClient {
         let _ = self.call(Request::Ack { id });
     }
 
-    pub fn list(&mut self) -> Vec<SessionSummary> {
+    /// `None` means the daemon is unreachable, which is not the same as having no terminals.
+    pub fn list(&mut self) -> Option<Vec<SessionSummary>> {
+        if let Ok(Response::Sessions(list)) = self.call(Request::List) {
+            return Some(list);
+        }
+        *self = Self::connect_raw(&socket_path()).ok()?;
         match self.call(Request::List) {
-            Ok(Response::Sessions(list)) => list,
-            _ => Vec::new(),
+            Ok(Response::Sessions(list)) => Some(list),
+            _ => None,
         }
     }
 
