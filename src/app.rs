@@ -959,7 +959,9 @@ impl App {
                 .find(|p| p.path == s.path)
                 .map(|p| p.name.as_str())
                 .unwrap_or("project");
-            let state = if s.needs_attention {
+            let state = if s.sleeping {
+                "asleep since the last restart"
+            } else if s.needs_attention {
                 "NEEDS ATTENTION (!)"
             } else if s.busy {
                 "busy"
@@ -971,7 +973,9 @@ impl App {
                 s.title,
                 term::format_idle_age(s.idle_secs)
             ));
-            if let Some(frame) = self.daemon.snapshot(s.id) {
+            if !s.sleeping
+                && let Some(frame) = self.daemon.snapshot(s.id)
+            {
                 let text_lines: Vec<String> = frame
                     .rows
                     .iter()
@@ -1119,7 +1123,7 @@ impl App {
                 });
             }
             ConfirmAction::StopDaemon => {
-                self.daemon.shutdown();
+                self.daemon.close_all();
                 self.should_quit = true;
             }
         }

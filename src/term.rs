@@ -285,6 +285,29 @@ impl TerminalSession {
         self.custom_title = Some(title);
     }
 
+    pub fn has_custom_title(&self) -> bool {
+        self.custom_title.is_some()
+    }
+
+    pub fn osc_title(&self) -> String {
+        self.osc_title.lock().map(|t| t.clone()).unwrap_or_default()
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        self.size
+    }
+
+    pub fn foreground_pid(&self) -> Option<u32> {
+        #[cfg(unix)]
+        {
+            self.master.process_group_leader()?.try_into().ok()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
     pub fn is_busy(&self) -> bool {
         self.last_activity
             .lock()

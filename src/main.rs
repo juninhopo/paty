@@ -11,6 +11,7 @@ mod log;
 mod metrics;
 mod orphan_agents;
 mod palette;
+mod restore;
 mod skills;
 mod store;
 mod links;
@@ -45,11 +46,18 @@ fn main() -> io::Result<()> {
     }
 
     if args.first().map(String::as_str) == Some("stop") {
-        if daemon::DaemonClient::stop_if_running()? {
+        if daemon::DaemonClient::stop_if_running(false)? {
             println!("paty daemon stopped");
         } else {
             println!("paty daemon is not running");
         }
+        return Ok(());
+    }
+
+    if args.first().map(String::as_str) == Some("restart") {
+        daemon::DaemonClient::stop_if_running(true)?;
+        let restored = daemon::DaemonClient::connect_or_spawn()?.list().len();
+        println!("paty daemon restarted with {restored} terminals");
         return Ok(());
     }
 
@@ -91,7 +99,9 @@ fn main() -> io::Result<()> {
         for p in &projects {
             println!("project: {} ({})", p.name, p.path.display());
             for s in sessions.iter().filter(|s| s.path == p.path) {
-                let state = if s.needs_attention {
+                let state = if s.sleeping {
+                    "asleep"
+                } else if s.needs_attention {
                     "attention"
                 } else if s.busy {
                     "busy"

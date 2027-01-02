@@ -2777,7 +2777,9 @@ fn terminal_status_line(
     let bg = selected.map(|(_, b)| b).unwrap_or(Color::Reset);
     let is_browser = session.title.starts_with("🌐 ");
     let raw_title = session.title.strip_prefix("🌐 ").unwrap_or(&session.title);
-    let (mark, mark_color) = if session.needs_attention {
+    let (mark, mark_color) = if session.sleeping {
+        ("☾", TEXT_DIM)
+    } else if session.needs_attention {
         ("!", WARN_COLOR)
     } else if session.busy {
         ("●", OK_COLOR)

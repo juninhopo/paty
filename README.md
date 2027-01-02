@@ -22,6 +22,7 @@ voice dictation, personal issues, and a built-in assistant — written from scra
 
 - **Plain folders work out of the box.** A project does not have to be a single git repo — multi-repo workspace folders work natively alongside git repos and worktrees.
 - **Persistent background daemon.** Quitting with `q` detaches without killing running shells or coding agents; reopening `paty` reattaches immediately.
+- **Survives a reboot.** Terminals come back with the same title, tag and link. Claude Code and OpenCode conversations stay asleep (`☾`) and resume when you open their terminal. Screen contents and other running commands are not restored.
 - **Zero-friction project management.** Run `paty .` in any folder, reorder projects and terminals directly in the sidebar (`Shift+↑/↓`), and undo accidental removals (`u`).
 - **Vim everywhere.** Navigate the sidebar, scroll terminals, edit prompts (`INS`/`NOR`), and enter **Vim Copy Mode** (`Ctrl+G`) in any terminal or `Ask` chat to select, yank, open URLs, or read text aloud without touching the mouse.
 - **100% local & private.** Projects, config, Ask history, voice models, and logs live on your machine under `~/.config/paty/`.
@@ -98,6 +99,7 @@ paty .                                         # add the current folder and open
 paty add ~/path/to/project                     # add one or more folders without opening the TUI
 paty list                                      # list projects and running terminals
 paty open ~/path/to/dir --title "task" -- cmd  # open a live terminal in paty and run a command
+paty restart                                   # restart the background daemon and restore its terminals
 paty stop                                      # stop the background daemon and close all terminals
 ```
 
@@ -160,6 +162,7 @@ Everything stays on your machine (respects `XDG_CONFIG_HOME`):
 - `~/.config/paty/config.json` — sidebar width, default agent, and personal issues repo
 - `~/.config/paty/ask/` — per-project Ask conversation history
 - `~/.config/paty/models/` — cached local speech-to-text model (`parakeet-tdt-0.6b-v3-Q8_0.gguf`)
+- `~/.config/paty/sessions.json` — open terminals, used to restore them after a reboot
 - `~/.config/paty/daemon.sock` — background daemon Unix socket
 - `~/.config/paty/paty.log` — internal event log
 

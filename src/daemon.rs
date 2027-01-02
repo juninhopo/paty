@@ -13,9 +13,11 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::restore::{self, Foreground, Registry, SavedTerminal};
 use crate::term::{TermFrame, TerminalSession};
 
 const PROTOCOL_VERSION: u32 = 2;
+const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SessionSummary {
@@ -27,6 +29,8 @@ pub struct SessionSummary {
     pub scroll_offset: usize,
     #[serde(default)]
     pub needs_attention: bool,
+    #[serde(default)]
+    pub sleeping: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -103,18 +107,58 @@ pub enum Response {
 struct StoredSession {
     path: PathBuf,
     term: TerminalSession,
+    sleeping: Option<Sleeping>,
+}
+
+/// A restored agent that has not been resumed yet; it wakes when its terminal is first viewed.
+struct Sleeping {
+    title: String,
+    resume: String,
+}
+
+impl StoredSession {
+    fn wake(&mut self) {
+        if let Some(sleeping) = self.sleeping.take() {
+            self.term.write_raw(format!("{}\r", sleeping.resume).as_bytes());
+        }
+    }
 }
 
 struct ServerState {
     next_id: u32,
     sessions: BTreeMap<u32, StoredSession>,
+    registry: Registry,
 }
 
 impl ServerState {
-    fn new() -> Self {
+    fn restored(saved: Vec<SavedTerminal>) -> Self {
+        let mut sessions = BTreeMap::new();
+        for t in &saved {
+            let Ok(mut term) =
+                TerminalSession::spawn(&t.path, t.title.clone(), t.rows, t.cols, 0, 0)
+            else {
+                continue;
+            };
+            if t.custom_title {
+                term.set_custom_title(t.title.clone());
+            }
+            let sleeping = t.resume.clone().map(|resume| Sleeping {
+                title: t.title.clone(),
+                resume,
+            });
+            sessions.insert(
+                t.id,
+                StoredSession {
+                    path: t.path.clone(),
+                    term,
+                    sleeping,
+                },
+            );
+        }
         Self {
-            next_id: 1,
-            sessions: BTreeMap::new(),
+            next_id: saved.iter().map(|t| t.id).max().unwrap_or(0) + 1,
+            sessions,
+            registry: Registry::new(saved),
         }
     }
 
@@ -147,8 +191,14 @@ pub fn run_server() -> io::Result<()> {
     let listener = UnixListener::bind(&sock)?;
     listener.set_nonblocking(true)?;
 
-    let state = Arc::new(Mutex::new(ServerState::new()));
+    let state = Arc::new(Mutex::new(ServerState::restored(restore::load())));
     let shutdown = Arc::new(AtomicBool::new(false));
+
+    let saver = {
+        let state = Arc::clone(&state);
+        let shutdown = Arc::clone(&shutdown);
+        thread::spawn(move || save_loop(&state, &shutdown))
+    };
 
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
@@ -167,11 +217,81 @@ pub fn run_server() -> io::Result<()> {
         }
     }
 
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = saver.join();
     if let Ok(mut st) = state.lock() {
         st.sessions.clear();
     }
     let _ = fs::remove_file(&sock);
     Ok(())
+}
+
+fn save_loop(state: &Mutex<ServerState>, shutdown: &AtomicBool) {
+    let mut written = None;
+    loop {
+        let due = Instant::now() + SAVE_INTERVAL;
+        while Instant::now() < due && !shutdown.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let stopping = shutdown.load(Ordering::Relaxed);
+        if let Some(terminals) = observe_sessions(state)
+            && written.as_ref() != Some(&terminals)
+            && restore::save(&terminals).is_ok()
+        {
+            written = Some(terminals);
+        }
+        if stopping {
+            return;
+        }
+    }
+}
+
+fn observe_sessions(state: &Mutex<ServerState>) -> Option<Vec<SavedTerminal>> {
+    let mut foreground = Vec::new();
+    let mut live = Vec::new();
+    for (&id, s) in &state.lock().ok()?.sessions {
+        if !s.term.is_alive() {
+            continue;
+        }
+        let pid = s.term.foreground_pid();
+        if let Some(pid) = pid {
+            foreground.push(Foreground {
+                pid,
+                path: s.path.clone(),
+                osc_title: s.term.osc_title(),
+            });
+        }
+        let (rows, cols) = s.term.size();
+        let title = match &s.sleeping {
+            Some(sleeping) => sleeping.title.clone(),
+            None => s.term.display_title(),
+        };
+        let terminal = SavedTerminal {
+            id,
+            path: s.path.clone(),
+            title: restore::steady_title(&title).to_string(),
+            custom_title: s.term.has_custom_title(),
+            rows,
+            cols,
+            resume: s.sleeping.as_ref().map(|sleeping| sleeping.resume.clone()),
+        };
+        live.push((pid, terminal));
+    }
+
+    let commands = restore::resume_commands(&foreground);
+    let mut st = state.lock().ok()?;
+    let live = live
+        .into_iter()
+        .filter(|(_, t)| st.sessions.contains_key(&t.id))
+        .map(|(pid, mut t)| {
+            if t.resume.is_none() {
+                t.resume = pid.and_then(|pid| commands.get(&pid).cloned());
+            }
+            t
+        })
+        .collect();
+    st.registry.observe(live, Instant::now());
+    Some(st.registry.terminals())
 }
 
 fn handle_client(
@@ -235,12 +355,13 @@ fn process_request(
             Ok(term) => {
                 let id = st.next_id;
                 st.next_id += 1;
-                st.sessions.insert(id, StoredSession { path, term });
+                st.sessions.insert(id, StoredSession { path, term, sleeping: None });
                 Response::Opened(id)
             }
             Err(e) => Response::Err(e.to_string()),
         },
         Request::Close { id } => {
+            st.registry.forget(id);
             if st.sessions.remove(&id).is_some() {
                 Response::Ok
             } else {
@@ -248,11 +369,23 @@ fn process_request(
             }
         }
         Request::CloseProject { path } => {
-            st.sessions.retain(|_, s| s.path != path);
+            let closed: Vec<u32> = st
+                .sessions
+                .iter()
+                .filter(|(_, s)| s.path == path)
+                .map(|(&id, _)| id)
+                .collect();
+            for id in closed {
+                st.sessions.remove(&id);
+                st.registry.forget(id);
+            }
             Response::Ok
         }
         Request::Rename { id, title } => {
             if let Some(s) = st.sessions.get_mut(&id) {
+                if let Some(sleeping) = &mut s.sleeping {
+                    sleeping.title = title.clone();
+                }
                 s.term.set_custom_title(title);
                 Response::Ok
             } else {
@@ -261,6 +394,7 @@ fn process_request(
         }
         Request::Input { id, bytes } => {
             if let Some(s) = st.sessions.get_mut(&id) {
+                s.wake();
                 s.term.write_raw(&bytes);
             }
             Response::Ok
@@ -313,17 +447,24 @@ fn process_request(
                 .map(|(&id, s)| SessionSummary {
                     id,
                     path: s.path.clone(),
-                    title: s.term.display_title(),
-                    busy: s.term.is_busy(),
+                    title: match &s.sleeping {
+                        Some(sleeping) => sleeping.title.clone(),
+                        None => s.term.display_title(),
+                    },
+                    busy: s.sleeping.is_none() && s.term.is_busy(),
                     idle_secs: s.term.idle_secs(),
                     scroll_offset: s.term.scroll_offset(),
                     needs_attention: s.term.needs_attention(),
+                    sleeping: s.sleeping.is_some(),
                 })
                 .collect();
             Response::Sessions(list)
         }
         Request::Snapshot { id } => {
-            Response::Frame(st.sessions.get(&id).map(|s| s.term.snapshot()))
+            Response::Frame(st.sessions.get_mut(&id).map(|s| {
+                s.wake();
+                s.term.snapshot()
+            }))
         }
         Request::Shutdown => {
             shutdown.store(true, Ordering::Relaxed);
@@ -346,9 +487,8 @@ impl DaemonClient {
                 return Ok(client);
             }
             // Outdated daemon from an older build: shut it down cleanly and respawn.
-            let _ = client.call(Request::Shutdown);
+            client.shutdown();
             let _ = fs::remove_file(&sock);
-            thread::sleep(Duration::from_millis(80));
         }
 
         let exe = env::current_exe()?;
@@ -375,12 +515,16 @@ impl DaemonClient {
         ))
     }
 
-    pub fn stop_if_running() -> io::Result<bool> {
+    pub fn stop_if_running(keep_terminals: bool) -> io::Result<bool> {
         let sock = socket_path();
         let Ok(mut client) = Self::connect_raw(&sock) else {
             return Ok(false);
         };
-        let _ = client.call(Request::Shutdown);
+        if keep_terminals {
+            client.shutdown();
+        } else {
+            client.close_all();
+        }
         Ok(true)
     }
 
@@ -511,8 +655,19 @@ impl DaemonClient {
         }
     }
 
+    /// Stops the daemon; its terminals come back the next time it starts.
     pub fn shutdown(&mut self) {
         let _ = self.call(Request::Shutdown);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while socket_path().exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Stops the daemon and closes its terminals for good.
+    pub fn close_all(&mut self) {
+        self.shutdown();
+        restore::clear();
     }
 }
 
