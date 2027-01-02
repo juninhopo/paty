@@ -15,6 +15,20 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+# At login cloudflared can start before DNS is up, and it exits instead of retrying.
+keep_tunnel_up() {
+  local child=""
+  trap '[[ -n "$child" ]] && kill "$child" 2>/dev/null; exit 0' TERM INT
+  while true; do
+    cloudflared tunnel --config "$CF_CONFIG" --no-autoupdate run >"$LOG_TUNNEL" 2>&1 &
+    child=$!
+    wait "$child" || true
+    sleep 5 &
+    child=$!
+    wait "$child" || true
+  done
+}
+
 lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | xargs -r kill 2>/dev/null || true
 
 node "$SERVER" "$@" >"$LOG_SERVER" 2>&1 &
@@ -31,7 +45,7 @@ PIN="$(grep "PATY_MOBILE_PIN" "$LOG_SERVER" | awk '{print $2}' | tail -n 1)"
 
 if [[ -f "$CF_CONFIG" ]]; then
   HOST="$(awk '/hostname:/ {print $3; exit}' "$CF_CONFIG" || true)"
-  cloudflared tunnel --config "$CF_CONFIG" --no-autoupdate run >"$LOG_TUNNEL" 2>&1 &
+  keep_tunnel_up &
   TUNNEL_PID=$!
   echo "=========================================="
   echo "  PATY MOBILE LIVE (FIXED TUNNEL)"
